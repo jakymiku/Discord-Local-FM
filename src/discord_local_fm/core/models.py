@@ -1,0 +1,124 @@
+"""Shared Pydantic data contracts across Core, TUI, Discord Bot, and MCP."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class LyricsMode(str, Enum):
+    INSTRUMENTAL = "instrumental"
+    AUTO = "auto"
+    CUSTOM = "custom"
+
+
+class BatchProfile(str, Enum):
+    RESPONSIVE = "responsive"
+    BALANCED = "balanced"
+    LOW_LOAD = "low_load"
+    CUSTOM = "custom"
+
+
+class RadioMode(str, Enum):
+    REALTIME = "realtime"
+    GAMEMODE = "gamemode"
+    PREBAKING = "prebaking"
+
+
+class GpuSlot(str, Enum):
+    IDLE = "idle"
+    MUSIC = "slot_a_music"
+    LLM = "slot_b_llm"
+    TTS = "slot_c_tts"
+
+
+class BatchSettings(BaseModel):
+    profile: BatchProfile = BatchProfile.BALANCED
+    tracks_per_batch: int = Field(default=2, ge=1, le=10)
+    announcements_per_batch: int = Field(default=2, ge=0, le=10)
+
+    @classmethod
+    def from_profile(cls, profile: BatchProfile) -> BatchSettings:
+        presets = {
+            BatchProfile.RESPONSIVE: (1, 1),
+            BatchProfile.BALANCED: (2, 2),
+            BatchProfile.LOW_LOAD: (4, 2),
+        }
+        tracks, announcements = presets.get(profile, (2, 2))
+        return cls(
+            profile=profile,
+            tracks_per_batch=tracks,
+            announcements_per_batch=announcements,
+        )
+
+
+class DJPersona(BaseModel):
+    dj_id: str
+    name: str
+    voice_caption: str
+    default_style_caption: str
+    news_style_caption: str
+    persona_prompt: str
+    ref_wav_path: Path | None = None
+
+
+class TrackRequest(BaseModel):
+    request_id: str
+    mood: str
+    lyrics_mode: LyricsMode = LyricsMode.INSTRUMENTAL
+    lyrics_theme: str | None = None
+    lyrics_text: str | None = None
+    requester: str = "listener"
+    duration_sec: int = Field(default=165, ge=30, le=600)
+    created_at: datetime = Field(default_factory=datetime.now)
+
+
+class ListenerMail(BaseModel):
+    sender: str
+    message: str
+    created_at: datetime = Field(default_factory=datetime.now)
+
+
+class IntelItem(BaseModel):
+    category: Literal["weather", "rail", "highway", "general", "game", "tech", "ai"]
+    title: str
+    summary: str
+    source_url: str | None = None
+    source_hash: str
+    fetched_at: datetime = Field(default_factory=datetime.now)
+
+
+class ShowSegment(BaseModel):
+    kind: Literal["track", "announcement", "news"]
+    audio_path: Path
+    bgm_path: Path | None = None
+    ducking_db: float = -13.0
+    title: str = ""
+    tts_engine: Literal["full", "turbo", "none"] = "none"
+
+
+class ShowManifest(BaseModel):
+    show_id: str
+    created_at: datetime = Field(default_factory=datetime.now)
+    target_minutes: int
+    dj_id: str
+    mood: str
+    segments: list[ShowSegment] = Field(default_factory=list)
+
+
+class RadioState(BaseModel):
+    mode: RadioMode = RadioMode.REALTIME
+    active_gpu_slot: GpuSlot = GpuSlot.IDLE
+    active_dj_id: str = "dj_1"
+    current_mood: str = "lo-fi chill radio, soft drums, warm keys, gentle bass"
+    current_track_title: str | None = None
+    batch: BatchSettings = Field(default_factory=BatchSettings)
+    last_tts_mode: Literal["full", "turbo", "none"] = "none"
+    last_tts_rtf: float | None = None
+    queued_requests: int = 0
+    queued_mails: int = 0
+    active_show_id: str | None = None

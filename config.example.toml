@@ -1,0 +1,48 @@
+[ui]
+default_tui = true              # dlfm --headless 指定時のみTUIを無効化
+
+[discord]
+guild_id = 0                    # 単一サーバー固定用（0の場合はグローバル同期）
+default_track_duration = 165    # 150〜180秒推奨
+news_interval_tracks = 3        # 3曲ごとにニュース・天気・交通枠
+
+[batch]
+profile = "balanced"            # "responsive" | "balanced" | "low_load" | "custom"
+tracks_per_batch = 2            # 1バッチで生成する曲数
+announcements_per_batch = 2     # 1バッチで生成するアナウンス本数（0で曲のみ）
+
+[mcp]
+enabled = true
+transport = "streamable-http"   # "stdio" | "streamable-http"
+host = "127.0.0.1"
+port = 8765
+auth_token = ""
+
+[gpu]
+acemusic_bin = "acemusic"
+acemusic_low_vram = true        # ACEMUSIC_LOW_VRAM=1
+acemusic_staged = true          # --staged (~4.2 GiB)
+tts_safety_margin_sec = 25.0
+
+[llm]
+backend = "polystrata"          # "polystrata" | "llama_server"
+base_url = "http://127.0.0.1:8080/v1"
+model = "Qwen4-35B-A3B-Enpitsu-JA-v2.1"
+ram_experts_mib = 6144
+
+[tts]
+full_checkpoint = "Aratako/Irodori-TTS-v5-Small"
+turbo_checkpoint = "Aratako/Irodori-TTS-v5-Small-MF"
+prefer_full = true
+
+[prebake]
+default_minutes = 120
+always_use_full_tts = true
+
+[intel]
+rustxng_url = "http://127.0.0.1:29483"
+lightpanda_bin = "lightpanda"
+weather_scope = "national"
+rail_scope = "national_shinkansen_and_major"
+highway_scope = "national_congestion_and_closure"
+news_categories = ["general", "game", "tech", "ai"]

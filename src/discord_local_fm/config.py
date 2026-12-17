@@ -1,0 +1,91 @@
+"""TOML configuration loader and validator for Discord Local FM."""
+
+from __future__ import annotations
+
+import tomllib
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from discord_local_fm.core.models import BatchSettings, DJPersona
+
+
+class UiConfig(BaseModel):
+    default_tui: bool = True
+
+
+class DiscordConfig(BaseModel):
+    guild_id: int = 0
+    default_track_duration: int = Field(default=165, ge=30, le=600)
+    news_interval_tracks: int = Field(default=3, ge=1, le=20)
+
+
+class McpConfig(BaseModel):
+    enabled: bool = True
+    transport: Literal["stdio", "streamable-http"] = "streamable-http"
+    host: str = "127.0.0.1"
+    port: int = Field(default=8765, ge=1024, le=65535)
+    auth_token: str = ""
+
+
+class GpuConfig(BaseModel):
+    acemusic_bin: str = "acemusic"
+    acemusic_low_vram: bool = True
+    acemusic_staged: bool = True
+    tts_safety_margin_sec: float = Field(default=25.0, ge=5.0)
+
+
+class LlmConfig(BaseModel):
+    backend: Literal["polystrata", "llama_server"] = "polystrata"
+    base_url: str = "http://127.0.0.1:8080/v1"
+    model: str = "Qwen4-35B-A3B-Enpitsu-JA-v2.1"
+    ram_experts_mib: int = Field(default=6144, ge=1024)
+
+
+class TtsConfig(BaseModel):
+    full_checkpoint: str = "Aratako/Irodori-TTS-v5-Small"
+    turbo_checkpoint: str = "Aratako/Irodori-TTS-v5-Small-MF"
+    prefer_full: bool = True
+
+
+class PrebakeConfig(BaseModel):
+    default_minutes: int = Field(default=120, ge=10, le=720)
+    always_use_full_tts: bool = True
+
+
+class IntelConfig(BaseModel):
+    rustxng_url: str = "http://127.0.0.1:29483"
+    lightpanda_bin: str = "lightpanda"
+    weather_scope: str = "national"
+    rail_scope: str = "national_shinkansen_and_major"
+    highway_scope: str = "national_congestion_and_closure"
+    news_categories: list[str] = Field(default_factory=lambda: ["general", "game", "tech", "ai"])
+
+
+class AppConfig(BaseModel):
+    ui: UiConfig = Field(default_factory=UiConfig)
+    discord: DiscordConfig = Field(default_factory=DiscordConfig)
+    batch: BatchSettings = Field(default_factory=BatchSettings)
+    mcp: McpConfig = Field(default_factory=McpConfig)
+    gpu: GpuConfig = Field(default_factory=GpuConfig)
+    llm: LlmConfig = Field(default_factory=LlmConfig)
+    tts: TtsConfig = Field(default_factory=TtsConfig)
+    prebake: PrebakeConfig = Field(default_factory=PrebakeConfig)
+    intel: IntelConfig = Field(default_factory=IntelConfig)
+
+
+def load_app_config(path: Path) -> AppConfig:
+    with path.open("rb") as f:
+        raw = tomllib.load(f)
+    return AppConfig.model_validate(raw)
+
+
+def load_dj_personas(path: Path) -> dict[str, DJPersona]:
+    with path.open("rb") as f:
+        raw = tomllib.load(f)
+    djs_raw = raw.get("djs", {})
+    personas: dict[str, DJPersona] = {}
+    for dj_id, payload in djs_raw.items():
+        personas[dj_id] = DJPersona(dj_id=dj_id, **payload)
+    return personas
