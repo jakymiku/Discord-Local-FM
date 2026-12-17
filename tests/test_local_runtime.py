@@ -96,7 +96,10 @@ async def test_prebaked_show_plays_in_game_mode_without_producers(tmp_path):
 
     controller.set_gamemode(True, show.show_id)
     scheduler = Scheduler(controller, data_dir=tmp_path, batch_producer=unexpected)
+    intro = await scheduler.next_segment()
+    assert intro is not None and intro.kind == "announcement"
     track = await scheduler.next_segment()
     assert track is not None and track.kind == "track"
+    assert intro.bgm_path == track.audio_path
     assert track.audio_path.is_relative_to(tmp_path / "tracks")
     assert controller.gpu.gamemode_enabled

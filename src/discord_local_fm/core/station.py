@@ -223,13 +223,13 @@ class Station:
         segments = []
         index = 0
         for i, track in enumerate(tracks, start=1):
-            segments.append(track)
             while index < i * len(plan.announcements) // len(tracks):
                 talk = plan.announcements[index]
                 segments.append(
                     await self._speak(dj, talk.text, talk.style_caption, track.audio_path)
                 )
                 index += 1
+            segments.append(track)
         self._live()
         if mails and not plan.fallback and queue[: len(mails)] == mails:
             del queue[: len(mails)]

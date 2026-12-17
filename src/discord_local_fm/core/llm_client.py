@@ -220,6 +220,8 @@ class LLMClient:
         n, m = batch.tracks_per_batch, batch.announcements_per_batch
         prompt = (
             f" DJ設定: {clean_text(dj.persona_prompt, 800)}。曲を{n}曲、トークを{m}本作る。"
+            "各トークは対応する曲の直前に流れる。曲数とトーク数が同じときは、"
+            "1本目で1曲目、2本目で2曲目というように1対1で次の曲を紹介する。"
             "リクエスト順を優先し、該当曲の前にリスナー名とテーマを自然に紹介する。"
             "歌なしの曲は instrumental と明記。トークは300文字以内、改行なし。"
             f"通常の話し方: {clean_text(dj.default_style_caption, 100)}。"

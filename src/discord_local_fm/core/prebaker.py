@@ -36,7 +36,7 @@ _MAX_TALKS_PER_TRACK = 10
 _MAX_TRACKS = 720 * _MAX_TRACKS_PER_MINUTE
 _MAX_TALKS = _MAX_TRACKS * _MAX_TALKS_PER_TRACK
 _MAX_BYTES = 8 * 1024 * 1024
-type Talk = Literal["announcement", "news"]
+type Talk = Literal["announcement"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +44,7 @@ class ShowPlan:
     """Music covers the target even without speech. Talk breaks add airtime."""
 
     durations: tuple[int, ...]
-    talks: tuple[tuple[Talk, ...], ...]  # Break after each track, in playback order.
+    talks: tuple[tuple[Talk, ...], ...]  # Intros before each track, in playback order.
 
     @property
     def track_count(self) -> int:
@@ -66,6 +66,7 @@ def plan_show(
     PrebakeConfig.model_validate({"default_minutes": minutes}, strict=True)
     if type(track_duration) is not int or not 30 <= track_duration <= 600:
         raise ValueError("Invalid track duration")
+    # Retain interval validation for callers. Replayable shows have no live headlines.
     if type(news_interval_tracks) is not int or not 1 <= news_interval_tracks <= 20:
         raise ValueError("Invalid news interval")
     settings = BatchSettings.model_validate((batch or BatchSettings()).model_dump(), strict=True)
@@ -75,13 +76,8 @@ def plan_show(
     duration, extra = divmod(seconds, count)
     talks: list[tuple[Talk, ...]] = []
     for i in range(1, count + 1):
-        # Preserve the configured speech ratio. News takes one slot when due,
-        # adding a break only if off-cycle. Zero announcements is music only.
         due = i * m // n - (i - 1) * m // n
-        if m and i % news_interval_tracks == 0:
-            talks.append(("news",) + ("announcement",) * max(0, due - 1))
-        else:
-            talks.append(("announcement",) * due)
+        talks.append(("announcement",) * due)
     return ShowPlan(tuple(duration + (i < extra) for i in range(count)), tuple(talks))
 
 
@@ -302,7 +298,6 @@ class Prebaker:
             segments = []
             index = 0
             for track, slots in zip(tracks, schedule.talks, strict=True):
-                segments.append(track)
                 for kind in slots:
                     talk = script.announcements[index]
                     output = _directory(root, "voices") / f"show_{nonce}_{index}.wav"
@@ -310,9 +305,7 @@ class Prebaker:
                         talk.text,
                         dj,
                         output,
-                        style_caption=dj.news_style_caption
-                        if kind == "news"
-                        else talk.style_caption,
+                        style_caption=talk.style_caption,
                         force_full=True,
                     )
                     if result.mode != "full":
@@ -329,6 +322,7 @@ class Prebaker:
                     )
                     index += 1
                     await step("tts", index, schedule.talk_count)
+                segments.append(track)
 
             now = datetime.now()
             show = ShowManifest(

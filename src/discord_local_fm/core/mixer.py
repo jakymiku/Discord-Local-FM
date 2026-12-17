@@ -98,15 +98,10 @@ def _input(path: Path, data_dir: Path) -> list[str]:
 def _duck_filter(db: float) -> str:
     if not math.isfinite(db) or not -15 <= db <= -12:
         raise ValueError("Expected ducking_db between -15 and -12")
-    # A dry fraction fixes the *maximum* attenuation independently of DJ level.
-    # The compressed portion fades back in during pauses. Voice is input 0 and
-    # controls the exact output duration, even if the music is shorter and loops.
-    wet = 1 - 10 ** (db / 20)
+    # Keep the looping bed at the same level through breaths and pauses.
     return (
-        "[0:a:0]asplit=2[voice][key];"
-        "[1:a:0][key]sidechaincompress=threshold=0.001:ratio=20:knee=1:"
-        f"attack=5:release=180:detection=peak:mix={wet:.8f}[bed];"
-        "[voice][bed]amix=inputs=2:duration=first:normalize=0:dropout_transition=0,"
+        f"[1:a:0]volume={db:g}dB[bed];"
+        "[0:a:0][bed]amix=inputs=2:duration=first:normalize=0:dropout_transition=0,"
         "alimiter=limit=0.97:level=false:latency=true[out]"
     )
 

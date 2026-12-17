@@ -44,7 +44,7 @@ def test_music_covers_target_without_short_tail(minutes, count):
     assert plan.track_count == plan.talk_count == count
     assert sum(plan.durations) == minutes * 60
     assert 30 <= min(plan.durations) <= max(plan.durations) <= 165
-    assert plan.talks.count(("news",)) == count // 3
+    assert plan.talks == (("announcement",),) * count
 
 
 def test_low_load_and_music_only():
@@ -52,7 +52,7 @@ def test_low_load_and_music_only():
     assert plan_show(10, batch=settings).talks == (
         (),
         ("announcement",),
-        ("news",),
+        (),
         ("announcement",),
     )
     settings.announcements_per_batch = 0
@@ -122,22 +122,15 @@ async def test_three_passes_full_tts_and_playback_order(rig, tmp_path):
         progress.append((stage, done, total))
 
     manifest = await baker.bake(DJ, "夜", progress=report)
-    assert events == ["llm"] + ["music"] * 4 + [
-        "ref", "ゆっくり", "ゆっくり", "はっきり", "ゆっくり"
-    ]
+    assert events == ["llm"] + ["music"] * 4 + ["ref"] + ["ゆっくり"] * 4
     assert progress == [("llm", 1, 1)] + [
         (stage, i, 4) for stage in ("music", "tts") for i in range(1, 5)
     ]
     assert baker.arbiter.state.mode == RadioMode.REALTIME
     assert manifest.target_minutes == 10
     assert baker.load(manifest.show_id) == manifest
-    assert [s.kind for s in manifest.segments][1::2] == [
-        "announcement",
-        "announcement",
-        "news",
-        "announcement",
-    ]
-    for track, talk in zip(manifest.segments[::2], manifest.segments[1::2], strict=True):
+    assert [s.kind for s in manifest.segments] == ["announcement", "track"] * 4
+    for talk, track in zip(manifest.segments[::2], manifest.segments[1::2], strict=True):
         assert track.kind == "track" and not track.audio_path.is_absolute()
         assert talk.bgm_path == track.audio_path
         assert talk.tts_engine == "full" and talk.ducking_db == -13
@@ -240,11 +233,11 @@ async def test_tampered_media_and_show_id_are_rejected(rig, tmp_path):
     show = await baker.bake(DJ, "夜")
     path = tmp_path / "shows" / f"{show.show_id}.json"
     for media in ("../local.wav", "tracks/../../x.wav", "voices/missing.wav", "//host/x.wav"):
-        show.segments[1].bgm_path = Path(media)
+        show.segments[0].bgm_path = Path(media)
         path.write_text(show.model_dump_json(), encoding="utf-8")
         with pytest.raises(ValueError):
             baker.load(show.show_id)
-    show.segments[1].bgm_path = None
+    show.segments[0].bgm_path = show.segments[1].audio_path
     valid_id = show.show_id
     show.show_id = "show_20260101_1300"
     path.write_text(show.model_dump_json(), encoding="utf-8")

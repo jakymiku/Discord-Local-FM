@@ -107,12 +107,15 @@ def test_refuse_unexpected_duck_level(tmp_path, bad):
         build_ffmpeg_args(segment, data_dir=tmp_path)
 
 
+TONE_AMPLITUDE = 8_000
+
+
 def tone(path: Path, *, seconds: float, frequency: int, dj: bool = False):
     rate, channels = (24_000, 1) if dj else (44_100, 2)
     samples = array("h")
     for i in range(round(seconds * rate)):
         active = not dj or 0.2 <= i / rate < 0.65
-        value = int(8_000 * math.sin(2 * math.pi * frequency * i / rate)) if active else 0
+        value = int(TONE_AMPLITUDE * math.sin(2 * math.pi * frequency * i / rate)) if active else 0
         samples.extend([value] * channels)
     with wave.open(str(path), "wb") as f:
         f.setparams((channels, 2, rate, 0, "NONE", ""))
@@ -120,7 +123,7 @@ def tone(path: Path, *, seconds: float, frequency: int, dj: bool = False):
 
 
 @needs_ffmpeg
-def test_real_mix_ducks_to_target_and_recovers_across_loops(tmp_path):
+def test_real_mix_keeps_bed_ducked_through_pauses_and_loops(tmp_path):
     voice = asset(tmp_path, "voices/dj.wav")
     bed = asset(tmp_path, "tracks/short.wav")
     tone(voice, seconds=1.11, frequency=1600, dj=True)
@@ -141,10 +144,10 @@ def test_real_mix_ducks_to_target_and_recovers_across_loops(tmp_path):
         y = sum(v * math.sin(i * omega) for i, v in enumerate(chunk))
         return 2 * math.hypot(x, y) / len(chunk)
 
-    bed_only = amplitude(50, 340)
     assert amplitude(400, 1600) > 5_000
-    assert 20 * math.log10(amplitude(400, 340) / bed_only) == pytest.approx(-13, abs=0.5)
-    assert amplitude(950, 340) == pytest.approx(bed_only, rel=0.02)
+    for start_ms in (50, 400, 950):
+        gain_db = 20 * math.log10(amplitude(start_ms, 340) / TONE_AMPLITUDE)
+        assert gain_db == pytest.approx(item.ducking_db, abs=0.5)
 
 
 @needs_ffmpeg

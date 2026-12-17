@@ -157,14 +157,14 @@ async def test_live_batch_then_music_only_and_mail(rig):
     ready = [await rig.queue.next_segment() for _ in range(6)]
     assert [item.kind for item in ready] == [
         "track",
-        "track",
         "announcement",
         "track",
         "track",
         "announcement",
+        "track",
     ]
-    assert ready[2].bgm_path == ready[1].audio_path
-    assert ready[5].bgm_path == ready[4].audio_path
+    assert ready[1].bgm_path == ready[2].audio_path
+    assert ready[4].bgm_path == ready[5].audio_path
     assert rig.events == ["llm"] + ["music"] * 4 + ["ref", "tts", "tts"]
     assert all(song[1] == 95 for song in rig.songs)
     assert rig.runtime.llm.generate_batch.await_args.kwargs["mails"] == [mail]
@@ -186,7 +186,9 @@ async def test_news_opt_in_category_speech_deadline_and_playback_ack(rig, tmp_pa
     rig.radio.set_batch(BatchProfile.RESPONSIVE)
     await rig.queue.prefetch()
     intel.fetch.assert_not_awaited()
+    assert (await rig.queue.next_segment()).kind == "announcement"
     current = await rig.queue.next_segment()
+    assert current.kind == "track"
     rig.radio.config.discord.default_track_duration = 30
     # Simulate playback of a different existing track as a 30s fallback.
     bed = wav(tmp_path / "tracks" / "existing.wav")
@@ -265,8 +267,8 @@ async def test_prebake_single_lease_then_game_pack(rig):
     assert rig.radio.state.mode == RadioMode.REALTIME and rig.radio.state.active_dj_id == "a"
     rig.radio.set_gamemode(True, show.show_id)
     await rig.queue.prefetch()
-    assert (await rig.queue.next_segment()).title == "曲0"
     assert (await rig.queue.next_segment()).tts_engine == "full"
+    assert (await rig.queue.next_segment()).title == "曲0"
     assert rig.events == ["llm", "music", "music", "ref", "tts", "tts"]
     rig.runtime.intel.fetch.assert_not_awaited()
 
