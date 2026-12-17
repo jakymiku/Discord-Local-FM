@@ -102,3 +102,46 @@ def test_model_check_keeps_absolute_paths_and_resolves_relative_to_config(
     bundled.unlink()
     assert main(["--check-models", "--config", str(cfg)]) == 2
     assert "llm.model_path" in capsys.readouterr().err
+
+
+def test_smoke_mode_cannot_enable_discord_or_mcp():
+    import pytest
+
+    with pytest.raises(SystemExit) as caught:
+        main(["--smoke", "--discord", "--mcp"])
+    assert caught.value.code == 2
+
+
+async def test_services_shut_down_together_when_one_finishes():
+    import asyncio
+
+    from discord_local_fm.main import _run_until_one_stops
+
+    ready = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def service():
+        try:
+            ready.set()
+            await asyncio.Future()
+        finally:
+            closed.set()
+
+    await _run_until_one_stops([service(), ready.wait()])
+    assert closed.is_set()
+
+
+def test_shared_controller_mood_news_and_skip_callbacks():
+    from discord_local_fm.config import AppConfig
+    from discord_local_fm.core.controller import RadioController
+
+    config = AppConfig()
+    ctrl = RadioController(config, {})
+    calls = []
+    ctrl.set_news_handler(calls.append)
+    ctrl.set_skip_handler(lambda: calls.append("skip") or True)
+    assert not ctrl.trigger_news("weather")
+    config.intel.enabled = True
+    assert ctrl.trigger_news("rail")
+    assert ctrl.set_mood("  雨のジャズ  ", now=True) == "雨のジャズ"
+    assert calls == ["rail", "skip"]

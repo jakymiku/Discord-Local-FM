@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import stat
 import subprocess
 from collections.abc import Iterator
@@ -139,6 +140,11 @@ class PCMSource(AudioSource):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             shell=False,
+            env={
+                k: v
+                for k, v in os.environ.items()
+                if k.upper() not in {"DISCORD_TOKEN", "DLFM_MCP_AUTH_TOKEN"}
+            },
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 

@@ -47,3 +47,6 @@ models/tts/*
 !models/ace/.gitkeep
 !models/llm/.gitkeep
 !models/tts/.gitkeep
+
+# Optional locally provisioned engine binaries and runtimes
+engines/

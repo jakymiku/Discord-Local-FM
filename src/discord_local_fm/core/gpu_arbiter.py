@@ -49,6 +49,14 @@ class GpuArbiter:
     def gamemode_enabled(self) -> bool:
         return self.state.mode == RadioMode.GAMEMODE
 
+    def owns_slot(self, slot: GpuSlot) -> bool:
+        """Whether this exact worker task owns the requested slot, not just an observer."""
+        return (
+            self._active is not None
+            and self._active is asyncio.current_task()
+            and self.state.active_gpu_slot == slot
+        )
+
     def _cancel_active(self) -> None:
         if self._active is not None and not self._active.cancelling():
             self._active.cancel()

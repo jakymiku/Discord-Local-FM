@@ -264,9 +264,10 @@ async def test_irodori_argv_and_float_wav(
     calls: list[list[str]] = []
     script = tmp_path / "Irodori TTS/infer.py"
     script.parent.mkdir()
-    script.touch()
+    script.write_text("# test only", encoding="utf-8")
     python = tmp_path / "python.exe"
-    python.touch()
+    python.write_bytes(b"mock executable")
+    python.chmod(0o755)
     monkeypatch.setenv("IRODORI_INFER_PY", str(script))
     monkeypatch.setenv("IRODORI_PYTHON", str(python))
 
@@ -296,7 +297,7 @@ async def test_irodori_argv_and_float_wav(
 
 async def test_explicit_irodori_file_takes_precedence_over_hub(tmp_path, monkeypatch):
     script = tmp_path / "infer.py"
-    script.touch()
+    script.write_text("# test only", encoding="utf-8")
     monkeypatch.setenv("IRODORI_INFER_PY", str(script))
     weight = tmp_path / "local full model.safetensors"
     weight.write_bytes(b"synthetic weight")

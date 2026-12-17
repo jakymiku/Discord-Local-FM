@@ -59,6 +59,7 @@ class PrebakeConfig(BaseModel):
 
 
 class IntelConfig(BaseModel):
+    enabled: bool = False
     rustxng_url: str = "http://127.0.0.1:29483"
     lightpanda_bin: str = "lightpanda"
     weather_scope: str = "national"

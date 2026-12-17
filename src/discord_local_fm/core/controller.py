@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
+
 from discord_local_fm.config import AppConfig
 from discord_local_fm.core.gpu_arbiter import GpuArbiter
 from discord_local_fm.core.models import (
@@ -19,13 +22,15 @@ class RadioController:
 
     def __init__(self, config: AppConfig, djs: dict[str, DJPersona]) -> None:
         self.config = config
-        self.djs = djs
+        self.djs = dict(djs)
         self.state = RadioState(batch=config.batch.model_copy())
         if djs and self.state.active_dj_id not in djs:
             self.state.active_dj_id = next(iter(djs))
         self.gpu = GpuArbiter(self.state)
         self.request_queue: list[TrackRequest] = []
         self.mail_queue: list[ListenerMail] = []
+        self._skip_handler: Callable[[], bool] | None = None
+        self._news_handler: Callable[[str | None], None] | None = None
 
     def get_status(self) -> RadioState:
         self.state.queued_requests = len(self.request_queue)
@@ -33,6 +38,8 @@ class RadioController:
         return self.state
 
     def queue_track(self, req: TrackRequest) -> TrackRequest:
+        if len(self.request_queue) >= 50:
+            raise ValueError("リクエストキューが満杯です")
         self.request_queue.append(req)
         self.state.queued_requests = len(self.request_queue)
         return req
@@ -71,6 +78,44 @@ class RadioController:
         return self.djs[dj_id]
 
     def send_mail(self, mail: ListenerMail) -> ListenerMail:
+        if len(self.mail_queue) >= 50:
+            raise ValueError("お便りキューが満杯です")
         self.mail_queue.append(mail)
         self.state.queued_mails = len(self.mail_queue)
         return mail
+
+    def set_mood(self, mood: str, *, now: bool = False) -> str:
+        mood = mood.strip()
+        if not mood or len(mood) > 400 or any(ord(ch) < 32 for ch in mood):
+            raise ValueError("曲調は1〜400文字の1行で指定してください")
+        self.state.current_mood = mood
+        if now:
+            self.skip_track()
+        return mood
+
+    def add_dj(self, dj: DJPersona) -> DJPersona:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", dj.dj_id):
+            raise ValueError("DJ IDには半角英数字、ハイフン、下線が使えます")
+        if dj.dj_id in self.djs:
+            raise ValueError("同じIDのDJが登録されています")
+        if len(self.djs) >= 50:
+            raise ValueError("DJは最大50件です")
+        self.djs[dj.dj_id] = dj
+        return dj
+
+    def set_skip_handler(self, handler: Callable[[], bool] | None) -> None:
+        self._skip_handler = handler
+
+    def skip_track(self) -> bool:
+        return self._skip_handler() if self._skip_handler is not None else False
+
+    def set_news_handler(self, handler: Callable[[str | None], None] | None) -> None:
+        self._news_handler = handler
+
+    def trigger_news(self, category: str | None = None) -> bool:
+        if category not in (None, "weather", "rail", "highway", "general", "game", "tech", "ai"):
+            raise ValueError("未対応の情報カテゴリです")
+        if self._news_handler is None or not self.config.intel.enabled:
+            return False
+        self._news_handler(category)
+        return True

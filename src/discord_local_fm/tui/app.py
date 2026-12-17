@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from uuid import uuid4
 
 from rich.text import Text
@@ -19,6 +20,7 @@ from discord_local_fm.core.models import (
     BatchSettings,
     GpuSlot,
     RadioMode,
+    ShowManifest,
     TrackRequest,
 )
 
@@ -72,6 +74,9 @@ class RadioApp(App[None]):
         ("d", "dj", "次のDJ"),
         ("b", "batch", "次のバッチ"),
         ("g", "game", "ゲームモード"),
+        ("n", "skip", "次の曲"),
+        ("r", "news", "ニュース"),
+        ("p", "prebake", "作り置き"),
         ("q", "quit", "終了"),
     ]
     CSS = """
@@ -96,8 +101,17 @@ class RadioApp(App[None]):
     TrackDialog #hint { color: #82e1c5; }
     """
 
-    def __init__(self, controller: RadioController) -> None:
+    def __init__(
+        self,
+        controller: RadioController,
+        *,
+        live: bool = False,
+        prebake: Callable[[], Awaitable[ShowManifest]] | None = None,
+    ) -> None:
         super().__init__()
+        self.live = live
+        self.prebake = prebake
+        self._snapshot: tuple | None = None
         self.controller = controller
         self.presets = {
             p: BatchSettings.from_profile(p) for p in BatchProfile if p != BatchProfile.CUSTOM
@@ -107,7 +121,8 @@ class RadioApp(App[None]):
             self.presets[initial.profile] = initial.model_copy()
 
     def compose(self) -> ComposeResult:
-        yield Static("Discord Local FM     オフライン｜生成・再生なし", id="banner")
+        state = "サービス操作モード" if self.live else "オフライン｜生成・再生なし"
+        yield Static(f"Discord Local FM     {state}", id="banner")
         yield Static(id="status", markup=False)
         yield Static(id="station", markup=False)
         with Horizontal(id="panels"):
@@ -123,18 +138,34 @@ class RadioApp(App[None]):
         self._sync_queue()
         self._sync_controls()
         self.action_focus_queue()
+        if self.live:
+            self.set_interval(0.5, self._refresh_shared)
+
+    def _refresh_shared(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        status = self.controller.get_status()
+        queue = tuple((r.request_id, r.mood) for r in self.controller.request_queue)
+        djs = tuple((k, v.name) for k, v in self.controller.djs.items())
+        snapshot = (queue, status.model_dump_json(), djs)
+        if snapshot != self._snapshot:
+            if self._snapshot is None or queue != self._snapshot[0]:
+                self._sync_queue(preserve=True)
+            self._sync_controls()
+            self._snapshot = snapshot
 
     def on_resize(self, event: Resize) -> None:
         self.query_one("#panels").set_class(event.size.width < 72, "compact")
 
-    def _sync_queue(self) -> None:
+    def _sync_queue(self, *, preserve: bool = False) -> None:
         queue = self.query_one("#queue", OptionList)
         requests = self.controller.request_queue
         queue.border_title = f"リクエスト  {len(requests)} 件"
+        selected = queue.highlighted if preserve else None
         queue.clear_options().add_options(
             ["＋ 曲を追加", *(Text(f"{i:02}  {req.mood}") for i, req in enumerate(requests, 1))]
         )
-        queue.highlighted = len(requests)
+        queue.highlighted = min(selected if selected is not None else len(requests), len(requests))
 
     def _sync_controls(self) -> None:
         state = self.controller.get_status()
@@ -149,7 +180,10 @@ class RadioApp(App[None]):
         )
         self.query_one("#station", Static).update(
             f"DJ    {dj.name if dj else '未設定'}\n曲調  {state.current_mood}"
+            + (f"\n再生  {state.current_track_title or '待機'}" if self.live else "")
         )
+        if state.batch.profile == BatchProfile.CUSTOM:
+            self.presets[state.batch.profile] = state.batch.model_copy()
         controls = self.query_one("#controls", OptionList)
         index = controls.highlighted
         game = "ON" if state.mode == RadioMode.GAMEMODE else "OFF"
@@ -183,7 +217,7 @@ class RadioApp(App[None]):
     def select_track(self, event: OptionList.OptionSelected) -> None:
         if event.option_index == 0:
             self.action_add()
-        else:
+        elif event.option_index <= len(self.controller.request_queue):
             track = self.controller.request_queue[event.option_index - 1]
             self.notify(f"{track.mood}\n{track.duration_sec}秒 / {track.requester}", markup=False)
 
@@ -209,7 +243,8 @@ class RadioApp(App[None]):
 
     def action_batch(self) -> None:
         profiles = list(self.presets)
-        current = profiles.index(self.controller.get_status().batch.profile)
+        active = self.controller.get_status().batch.profile
+        current = profiles.index(active) if active in profiles else -1
         self._choose_batch(profiles[(current + 1) % len(profiles)])
 
     def action_dj(self) -> None:
@@ -219,6 +254,36 @@ class RadioApp(App[None]):
             self.controller.set_dj(ids[(current + 1) % len(ids)])
             self._sync_controls()
 
+    def action_skip(self) -> None:
+        if not self.controller.skip_track():
+            self.notify("スキップできる再生はありません。")
+
+    def action_news(self) -> None:
+        if not self.controller.trigger_news():
+            self.notify("ニュース取得は無効です。")
+        else:
+            self.notify("ニュース枠を予約しました。")
+
+    def action_prebake(self) -> None:
+        if self.prebake is None:
+            self.notify("作り置きはサービス操作モードで使えます。")
+            return
+        if any(worker.name == "prebake" for worker in self.workers):
+            self.notify("作り置きを生成中です。")
+            return
+        self.run_worker(self._bake(), name="prebake")
+
+    async def _bake(self) -> None:
+        assert self.prebake is not None
+        try:
+            manifest = await self.prebake()
+        except Exception:
+            self.notify(
+                "作り置きに失敗しました。エンジン設定を確認してください。", severity="error"
+            )
+        else:
+            self.notify(f"作り置き完了: {manifest.show_id}", markup=False)
+
     def action_add(self) -> None:
         self.push_screen(
             TrackDialog(self.controller.config.discord.default_track_duration), self._enqueue
@@ -227,13 +292,17 @@ class RadioApp(App[None]):
     def _enqueue(self, mood: str | None) -> None:
         if mood is None:
             return
-        self.controller.queue_track(
-            TrackRequest(
-                request_id=uuid4().hex,
-                mood=mood,
-                requester="TUI",
-                duration_sec=self.controller.config.discord.default_track_duration,
+        try:
+            self.controller.queue_track(
+                TrackRequest(
+                    request_id=uuid4().hex,
+                    mood=mood,
+                    requester="TUI",
+                    duration_sec=self.controller.config.discord.default_track_duration,
+                )
             )
-        )
+        except ValueError:
+            self.notify("リクエストキューが満杯です。", severity="warning")
+            return
         self._sync_queue()
         self.action_focus_queue()

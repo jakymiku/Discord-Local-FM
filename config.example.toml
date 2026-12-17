@@ -2,7 +2,7 @@
 default_tui = true              # dlfm --headless 指定時のみTUIを無効化
 
 [discord]
-guild_id = 0                    # 単一サーバー固定用（0の場合はグローバル同期）
+guild_id = 0                    # Discord起動には正のテストサーバーIDが必要（0なら起動拒否）
 default_track_duration = 165    # 150〜180秒推奨
 news_interval_tracks = 3        # 3曲ごとにニュース・天気・交通枠
 
@@ -14,9 +14,9 @@ announcements_per_batch = 2     # 1バッチで生成するアナウンス本数
 [mcp]
 enabled = true
 transport = "streamable-http"   # "stdio" | "streamable-http"
-host = "127.0.0.1"
+host = "127.0.0.1"             # MCPはループバックのみ
 port = 8765
-auth_token = ""
+auth_token = ""                 # HTTPは必須。通常はDLFM_MCP_AUTH_TOKENを優先
 
 [gpu]
 acemusic_bin = "acemusic"
@@ -44,6 +44,7 @@ default_minutes = 120
 always_use_full_tts = true
 
 [intel]
+enabled = false # 公開ソースの取得を明示的に有効にする場合のみ true
 rustxng_url = "http://127.0.0.1:29483"
 lightpanda_bin = "lightpanda"
 weather_scope = "national"

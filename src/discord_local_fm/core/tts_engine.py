@@ -6,7 +6,6 @@ import math
 import os
 import re
 import struct
-import sys
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -19,6 +18,7 @@ from typing import Literal
 from discord_local_fm.config import AppConfig, check_model_reference
 from discord_local_fm.core.gpu_arbiter import GpuArbiter, run_process
 from discord_local_fm.core.models import DJPersona, GpuSlot, RadioMode
+from discord_local_fm.engines import resolve_engines
 
 TtsMode = Literal["full", "turbo"]
 _REFERENCE_TEXT = (
@@ -56,12 +56,14 @@ class TtsResult:
 
 async def _run_irodori(job: TtsJob) -> None:
     """Use a trusted, separately installed Irodori checkout and already cached models."""
-    script = Path(os.environ.get("IRODORI_INFER_PY", ""))
-    python = Path(os.environ.get("IRODORI_PYTHON", sys.executable))
-    if not script.is_absolute() or script.name != "infer.py" or not script.is_file():
-        raise RuntimeError("Set IRODORI_INFER_PY to the absolute path of Irodori-TTS infer.py")
-    if not python.is_absolute() or not python.is_file():
-        raise RuntimeError("Set IRODORI_PYTHON to the absolute path of the Irodori Python binary")
+    engines = resolve_engines(AppConfig())
+    try:
+        script = Path(engines.require("irodori_infer"))
+        python = Path(engines.require("irodori_python"))
+    except ValueError as exc:
+        raise RuntimeError(
+            "Verify IRODORI_INFER_PY and IRODORI_PYTHON with --check-engines"
+        ) from exc
     if job.checkpoint_path is not None:
         model_arg = f"--checkpoint={check_model_reference(job.checkpoint_path)}"
     elif re.fullmatch(r"[\w-]+/[\w-][\w.-]*", job.checkpoint, re.ASCII):

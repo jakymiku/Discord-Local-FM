@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
+import os
 import sys
+from collections.abc import Coroutine
 from pathlib import Path
 
 from discord_local_fm.config import (
     MODEL_REFERENCE_FIELDS,
+    AppConfig,
     check_model_reference,
     load_app_config,
     load_dj_personas,
 )
 from discord_local_fm.core.controller import RadioController
+from discord_local_fm.core.models import DJPersona
+
+
+class CliError(ValueError):
+    """A CLI message safe for display."""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -33,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--headless",
         action="store_true",
-        help="Validate local settings without starting the TUI or connecting to Discord",
+        help="Run without the TUI; without services, validate settings and exit",
     )
     parser.add_argument(
         "--check",
@@ -45,6 +55,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Check configured model paths without loading models or connecting",
     )
+    parser.add_argument("--check-engines", action="store_true", help="Inspect engine paths only")
+    parser.add_argument("--smoke", action="store_true", help="Generate one local test program")
+    parser.add_argument("--discord", action="store_true", help="Enable the configured Discord bot")
+    parser.add_argument(
+        "--mcp", action="store_true", help="Enable the configured local MCP service"
+    )
+    parser.add_argument("--data-dir", type=Path, help="Output directory (default: data)")
     return parser
 
 
@@ -52,8 +69,110 @@ def _local_or_example(local: Path, example: Path) -> Path:
     return local if local.exists() else example
 
 
+async def _run_until_one_stops(tasks: list[Coroutine]) -> None:
+    """Keep services in one process; exiting any owner cancels and reaps peers."""
+    pending = [asyncio.create_task(coro) for coro in tasks]
+    try:
+        done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+def _private_setting(key: str, cfg_path: Path) -> str:
+    from dotenv import dotenv_values
+
+    value = os.environ.get(key)
+    if value is None:
+        env_file = cfg_path.absolute().parent / ".env"
+        if env_file.is_file():
+            value = dotenv_values(env_file, interpolate=False).get(key)
+    return (value or "").strip()
+
+
+async def _run_station(
+    cfg: AppConfig,
+    djs: dict[str, DJPersona],
+    *,
+    cfg_path: Path,
+    data_dir: Path,
+    enable_discord: bool,
+    enable_mcp: bool,
+    with_tui: bool,
+) -> None:
+    from discord_local_fm.core.station import create_station
+
+    if enable_mcp and not cfg.mcp.enabled:
+        raise CliError("MCP is disabled in config")
+    stdio = enable_mcp and cfg.mcp.transport == "stdio"
+    if stdio and enable_discord:
+        raise CliError("MCP stdio is exclusive; select loopback HTTP to share with Discord")
+    discord_token = _private_setting("DISCORD_TOKEN", cfg_path) if enable_discord else ""
+    if enable_discord and (
+        cfg.discord.guild_id <= 0
+        or not discord_token
+        or discord_token == "your_discord_bot_token_here"
+    ):
+        raise CliError("Discord needs an explicit guild ID and bot token")
+    if enable_mcp and not stdio:
+        cfg.mcp.auth_token = _private_setting("DLFM_MCP_AUTH_TOKEN", cfg_path) or cfg.mcp.auth_token
+        if not cfg.mcp.auth_token:
+            raise CliError("Loopback MCP HTTP requires a bearer token")
+
+    ffmpeg = "ffmpeg"
+    if enable_discord or enable_mcp:
+        from discord_local_fm.engines import resolve_engines
+
+        engines = resolve_engines(cfg)
+        report = engines.report()
+        external_cpu = os.environ.get("DLFM_LLM_EXTERNAL_CPU") == "1"
+        installed = tuple(
+            name
+            for name, state in report.items()
+            if state == "ok" and not (name == "llm" and external_cpu)
+        )
+        try:
+            if enable_discord:
+                ffmpeg = engines.require("ffmpeg")
+            engines.activate(cfg, required=installed)
+        except ValueError as exc:
+            raise CliError("エンジンの参照先を --check-engines で確認してください") from exc
+
+    station = create_station(cfg, djs, data_dir=data_dir)
+    tasks: list[Coroutine] = []
+    if enable_discord:
+        from discord_local_fm.bot.discord_radio import create_bot
+
+        async def discord_service() -> None:
+            bot = create_bot(
+                station.controller, station.scheduler, prebake=station.prebake, ffmpeg=ffmpeg
+            )
+            async with bot:
+                await bot.start(discord_token)
+
+        tasks.append(discord_service())
+    if enable_mcp:
+        from discord_local_fm.mcp.server import run_mcp
+
+        tasks.append(run_mcp(station.controller, prebake=station.prebake))
+    if with_tui and not stdio:
+        from discord_local_fm.tui.app import RadioApp
+
+        tasks.append(RadioApp(station.controller, live=True, prebake=station.prebake).run_async())
+    await _run_until_one_stops(tasks)
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    check_count = sum((args.check, args.check_models, args.check_engines, args.smoke))
+    if check_count > 1 or (check_count and (args.discord or args.mcp)):
+        parser.error("Choose one check or smoke mode, without Discord/MCP")
+    data_dir = args.data_dir or Path("data")
     cfg_path = args.config or _local_or_example(Path("config.toml"), Path("config.example.toml"))
     djs_path = args.djs or _local_or_example(
         Path("config/djs.toml"), Path("config/djs.example.toml")
@@ -77,15 +196,52 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{section}.{field}: パス未指定（既存エンジン設定・キャッシュを使用）")
                 continue
             try:
-                selected = check_model_reference(reference, directory=section == "gpu")
-                if section == "llm" and selected.suffix.lower() != ".gguf":
-                    raise ValueError("Expected a GGUF entry file")
+                if section == "llm":
+                    from discord_local_fm.core.llm_session import check_llm_model
+
+                    check_llm_model(reference)
+                else:
+                    check_model_reference(reference, directory=section == "gpu")
             except (OSError, ValueError):
                 print(f"{section}.{field}: 指定された場所を確認できません", file=sys.stderr)
                 invalid = True
             else:
                 print(f"{section}.{field}: 参照先あり")
         return 2 if invalid else 0
+
+    if args.check_engines or args.smoke or args.discord or args.mcp:
+        try:
+            if args.check_engines:
+                from discord_local_fm.engines import resolve_engines
+
+                print(json.dumps(resolve_engines(cfg).report(), ensure_ascii=False, indent=2))
+            elif args.smoke:
+                from discord_local_fm.smoke import run_smoke
+
+                report = asyncio.run(run_smoke(cfg, djs, data_dir=data_dir))
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+            else:
+                asyncio.run(
+                    _run_station(
+                        cfg,
+                        djs,
+                        cfg_path=cfg_path,
+                        data_dir=data_dir,
+                        enable_discord=args.discord,
+                        enable_mcp=args.mcp,
+                        with_tui=cfg.ui.default_tui and not args.headless,
+                    )
+                )
+        except KeyboardInterrupt:
+            return 130
+        except Exception as exc:
+            # Unknown exceptions may contain secrets or model paths.
+            from discord_local_fm.smoke import SmokeError
+
+            msg = str(exc) if isinstance(exc, (SmokeError, CliError)) else type(exc).__name__
+            print(f"起動またはテストに失敗: {msg}", file=sys.stderr)
+            return 2
+        return 0
 
     if args.check or args.headless or not cfg.ui.default_tui:
         print(
