@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 
 import httpx
 
-from discord_local_fm.config import GpuConfig
+from discord_local_fm.config import GpuConfig, check_model_reference
 from discord_local_fm.core.gpu_arbiter import GpuArbiter, managed_process, run_process
 from discord_local_fm.core.models import GpuSlot, LyricsMode, TrackRequest
 
@@ -135,7 +135,10 @@ class MusicWorker:
 
     async def _generate(self, caption: str, duration: int, seed: int, lyrics: str | None) -> Path:
         binary = self.config.acemusic_bin
-        env = os.environ.copy()
+        model_dir = self.config.acemusic_models_dir
+        if model_dir is not None:
+            check_model_reference(model_dir, directory=True)
+        env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
         env.pop("ACEMUSIC_HOST", None)
         env["ACEMUSIC_LOW_VRAM"] = "1" if self.config.acemusic_low_vram else "0"
         await _check_default_service(binary, env)
@@ -194,6 +197,9 @@ class MusicWorker:
         binary = args[0]
         library.mkdir()
         serve = [binary, "serve", "--port", str(port), "--out", str(library)]
+        if self.config.acemusic_models_dir is not None:
+            model_dir = check_model_reference(self.config.acemusic_models_dir, directory=True)
+            serve.extend(["--models", str(model_dir)])
         if self.config.acemusic_staged:
             serve.append("--staged")
         async with managed_process(serve, env=env) as server:

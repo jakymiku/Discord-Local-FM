@@ -6,7 +6,12 @@ import argparse
 import sys
 from pathlib import Path
 
-from discord_local_fm.config import load_app_config, load_dj_personas
+from discord_local_fm.config import (
+    MODEL_REFERENCE_FIELDS,
+    check_model_reference,
+    load_app_config,
+    load_dj_personas,
+)
 from discord_local_fm.core.controller import RadioController
 
 
@@ -35,6 +40,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Check local settings and DJ presets, then exit",
     )
+    parser.add_argument(
+        "--check-models",
+        action="store_true",
+        help="Check configured model paths without loading models or connecting",
+    )
     return parser
 
 
@@ -58,6 +68,24 @@ def main(argv: list[str] | None = None) -> int:
         # Do not echo parsed settings or embedded secrets in validation errors.
         print(f"Invalid or missing configuration: {cfg_path} / {djs_path}", file=sys.stderr)
         return 2
+
+    if args.check_models:
+        invalid = False
+        for section, field in MODEL_REFERENCE_FIELDS:
+            reference = getattr(getattr(cfg, section), field)
+            if reference is None:
+                print(f"{section}.{field}: パス未指定（既存エンジン設定・キャッシュを使用）")
+                continue
+            try:
+                selected = check_model_reference(reference, directory=section == "gpu")
+                if section == "llm" and selected.suffix.lower() != ".gguf":
+                    raise ValueError("Expected a GGUF entry file")
+            except (OSError, ValueError):
+                print(f"{section}.{field}: 指定された場所を確認できません", file=sys.stderr)
+                invalid = True
+            else:
+                print(f"{section}.{field}: 参照先あり")
+        return 2 if invalid else 0
 
     if args.check or args.headless or not cfg.ui.default_tui:
         print(

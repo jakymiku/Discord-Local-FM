@@ -292,3 +292,33 @@ async def test_irodori_argv_and_float_wav(
     assert f"--ref-wav={tmp_path / 'refs/ref_dj_1.wav'}" in turbo
     assert not any(a.startswith("--voice-caption") for a in turbo)
     assert sum(a.startswith("--output-wav=") for a in turbo) == 1
+
+
+async def test_explicit_irodori_file_takes_precedence_over_hub(tmp_path, monkeypatch):
+    script = tmp_path / "infer.py"
+    script.touch()
+    monkeypatch.setenv("IRODORI_INFER_PY", str(script))
+    weight = tmp_path / "local full model.safetensors"
+    weight.write_bytes(b"synthetic weight")
+    calls = []
+
+    async def capture(args, **_kwargs):
+        calls.append(args)
+
+    monkeypatch.setattr(tts_engine, "run_process", capture)
+    from dataclasses import replace
+
+    job = TtsJob(
+        TEXT,
+        "calm",
+        "org/fallback",
+        tmp_path / "out.wav",
+        voice_caption="warm",
+        checkpoint_path=weight,
+    )
+    await tts_engine._run_irodori(job)
+    assert f"--checkpoint={weight}" in calls[0]
+    assert not any(a.startswith("--hf-checkpoint") for a in calls[0])
+    with pytest.raises(ValueError, match="model file"):
+        await tts_engine._run_irodori(replace(job, checkpoint_path=tmp_path / "absent"))
+    assert len(calls) == 1

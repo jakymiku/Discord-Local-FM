@@ -40,6 +40,29 @@ GPU使用量の「ゼロ」は、Discord Local FMが管理する生成プロセ�
 OSや他アプリのGPU使用量までゼロにするものではありません。
 Windows実機でのCLI互換性・モデルのアンロード・長時間運転は未検証です。
 
+## PC内にあるモデルを使う
+
+`config.example.toml` を同じ場所の `config.toml` にコピーし、下記のキーだけ必要に応じて有効にします。
+相対パスは設定ファイルの場所が基準です。別ドライブの既存ファイルには絶対パスを指定します。
+Windowsでパスを書くなら `'D:/AI Models/…'` のように書けます。
+
+| 設定 | 新規の置き場所の例 | 指定するもの |
+| --- | --- | --- |
+| `gpu.acemusic_models_dir` | `models/ace` | ACE Music Flash用の一式があるモデルルート。サブフォルダ構造は元のまま |
+| `llm.model_path` | `models/llm/model.gguf` | 対応するエンジンに渡すGGUF。分割版は先頭ファイルを指定し、残りは同じ場所に置く |
+| `tts.full_checkpoint_path` | `models/tts/full.safetensors` | Irodoriのフル版チェックポイント |
+| `tts.turbo_checkpoint_path` | `models/tts/turbo.safetensors` | Irodoriのターボ版チェックポイント |
+
+`uv run dlfm --check-models` で、指定先の存在をロード・通信なしで確認できます。
+指定したパスが見つからない場合は停止し、別のモデルへの切り替えはしません。
+Radio側でモデルをコピーせず、`models/` はエンジンの置き場所とは別です。重みはGitに含めません。
+
+すでにPolyStrata/llama-server等をローカルで起動している場合は、`llm.base_url` と
+`llm.model` を指定します。この経路ではサーバー側の読み込み済みモデルを使用します。
+`llm.model_path` は管理ランチャーに渡す引数として実装済みですが、現段階のCLIは
+モデルサーバーを自動起動しません。Irodoriのトークナイザーやコーデック等は別途、
+既存のローカルキャッシュに揃っている必要があります。
+
 ## クレジット・関連OSS
 
 - [old-pgmrs-will/AceRadio](https://github.com/old-pgmrs-will/AceRadio) (MIT)

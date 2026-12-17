@@ -35,3 +35,15 @@ data/cache/*
 Thumbs.db
 .vscode/
 .idea/
+
+# Local model weights; commit only the empty folder markers
+models/*
+!models/ace/
+!models/llm/
+!models/tts/
+models/ace/*
+models/llm/*
+models/tts/*
+!models/ace/.gitkeep
+!models/llm/.gitkeep
+!models/tts/.gitkeep

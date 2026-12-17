@@ -73,3 +73,32 @@ def test_batch_config_uses_preset_defaults_without_discarding_explicit_counts(tm
     cfg = load_app_config(path)
     assert cfg.batch.profile == BatchProfile.CUSTOM
     assert cfg.batch.tracks_per_batch == 3
+
+
+def test_model_check_keeps_absolute_paths_and_resolves_relative_to_config(
+    tmp_path, monkeypatch, capsys
+):
+    from discord_local_fm.config import load_app_config
+    from discord_local_fm.core.llm_client import LLMClient
+
+    bundle = tmp_path / "station"
+    bundled = bundle / "models" / "llm" / "日本語.gguf"
+    bundled.parent.mkdir(parents=True)
+    bundled.write_bytes(b"GGUF demo")
+    external = tmp_path / "elsewhere full.safetensors"
+    external.write_bytes(b"not a real model")
+    cfg = bundle / "config.toml"
+    cfg.write_text(
+        "[llm]\nmodel_path = 'models/llm/日本語.gguf'\n"
+        f"[tts]\nfull_checkpoint_path = '{external.as_posix()}'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(ROOT)
+    assert main(["--check-models", "--config", str(cfg)]) == 0
+    assert capsys.readouterr().out.count("参照先あり") == 2
+    config = load_app_config(cfg)
+    assert config.tts.full_checkpoint_path == external
+    assert LLMClient(config.llm).server_args[-2:] == ("--model", str(bundled))
+    bundled.unlink()
+    assert main(["--check-models", "--config", str(cfg)]) == 2
+    assert "llm.model_path" in capsys.readouterr().err

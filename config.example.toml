@@ -20,6 +20,7 @@ auth_token = ""
 
 [gpu]
 acemusic_bin = "acemusic"
+# acemusic_models_dir = "models/ace"  # ACE Musicの既存モデルルートでも可
 acemusic_low_vram = true        # ACEMUSIC_LOW_VRAM=1
 acemusic_staged = true          # --staged (~4.2 GiB)
 tts_safety_margin_sec = 25.0
@@ -29,11 +30,14 @@ backend = "polystrata"          # "polystrata" | "llama_server"
 base_url = "http://127.0.0.1:8080/v1"
 model = "Qwen4-35B-A3B-Enpitsu-JA-v2.1"
 ram_experts_mib = 6144
+# model_path = "models/llm/model.gguf"  # 同梱/個別起動のエンジンに渡すローカルモデル
 
 [tts]
 full_checkpoint = "Aratako/Irodori-TTS-v5-Small"
 turbo_checkpoint = "Aratako/Irodori-TTS-v5-Small-MF"
 prefer_full = true
+# full_checkpoint_path = "models/tts/full.safetensors"
+# turbo_checkpoint_path = "models/tts/turbo.safetensors"
 
 [prebake]
 default_minutes = 120

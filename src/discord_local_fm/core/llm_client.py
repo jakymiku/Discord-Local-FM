@@ -14,7 +14,7 @@ from typing import Annotated, TypeVar
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
-from discord_local_fm.config import LlmConfig
+from discord_local_fm.config import LlmConfig, check_model_reference
 from discord_local_fm.core.intel_fetcher import bounded_request, clean_text, local_endpoint
 from discord_local_fm.core.models import (
     BatchSettings,
@@ -142,11 +142,22 @@ class LLMClient:
         self._transport = transport
         self._timeout = timeout
         self._model = config.model
-        self.server_args = (
+        self._model_path = config.model_path
+        self._backend_args = (
             ("--ram-experts-mib", str(config.ram_experts_mib))
             if config.backend == "polystrata"
             else ()
         )
+
+    @property
+    def server_args(self) -> tuple[str, ...]:
+        """Arguments for a separately managed local server; calling this never starts it."""
+        if self._model_path is None:
+            return self._backend_args
+        selected = check_model_reference(self._model_path)
+        if selected.suffix.lower() != ".gguf":
+            raise ValueError("Expected a local GGUF entry file")
+        return (*self._backend_args, "--model", str(selected))
 
     async def _ask(
         self,

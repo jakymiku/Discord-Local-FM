@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import tomllib
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -31,6 +31,7 @@ class McpConfig(BaseModel):
 
 class GpuConfig(BaseModel):
     acemusic_bin: str = "acemusic"
+    acemusic_models_dir: Path | None = None
     acemusic_low_vram: bool = True
     acemusic_staged: bool = True
     tts_safety_margin_sec: float = Field(default=25.0, ge=5.0)
@@ -40,12 +41,15 @@ class LlmConfig(BaseModel):
     backend: Literal["polystrata", "llama_server"] = "polystrata"
     base_url: str = "http://127.0.0.1:8080/v1"
     model: str = "Qwen4-35B-A3B-Enpitsu-JA-v2.1"
+    model_path: Path | None = None
     ram_experts_mib: int = Field(default=6144, ge=1024)
 
 
 class TtsConfig(BaseModel):
     full_checkpoint: str = "Aratako/Irodori-TTS-v5-Small"
     turbo_checkpoint: str = "Aratako/Irodori-TTS-v5-Small-MF"
+    full_checkpoint_path: Path | None = None
+    turbo_checkpoint_path: Path | None = None
     prefer_full: bool = True
 
 
@@ -75,6 +79,28 @@ class AppConfig(BaseModel):
     intel: IntelConfig = Field(default_factory=IntelConfig)
 
 
+MODEL_REFERENCE_FIELDS = (
+    ("gpu", "acemusic_models_dir"),
+    ("llm", "model_path"),
+    ("tts", "full_checkpoint_path"),
+    ("tts", "turbo_checkpoint_path"),
+)
+
+
+def check_model_reference(path: Path, *, directory: bool = False) -> Path:
+    """Verify a configured local input; never download, move or copy weights."""
+    path = path.expanduser()
+    if PureWindowsPath(path).drive.startswith("\\"):
+        raise ValueError("Network and device paths are not supported")
+    resolved = path.absolute()
+    if directory:
+        if not resolved.is_dir():
+            raise ValueError("Expected an existing model directory")
+    elif not resolved.is_file() or not resolved.stat().st_size:
+        raise ValueError("Expected an existing nonempty model file")
+    return resolved
+
+
 def load_app_config(path: Path) -> AppConfig:
     with path.open("rb") as f:
         raw = tomllib.load(f)
@@ -88,7 +114,19 @@ def load_app_config(path: Path) -> AppConfig:
         ):
             # Preserve numerical overrides without displaying a misleading preset label.
             batch["profile"] = "custom"
-    return AppConfig.model_validate(raw)
+    config = AppConfig.model_validate(raw)
+    # The same config works regardless of the process working directory.
+    for section, field in MODEL_REFERENCE_FIELDS:
+        owner = getattr(config, section)
+        selected = getattr(owner, field)
+        if selected is not None:
+            selected = selected.expanduser()
+            setattr(
+                owner,
+                field,
+                selected if selected.is_absolute() else path.absolute().parent / selected,
+            )
+    return config
 
 
 def load_dj_personas(path: Path) -> dict[str, DJPersona]:

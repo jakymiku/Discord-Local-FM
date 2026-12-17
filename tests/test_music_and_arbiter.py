@@ -371,3 +371,28 @@ async def test_no_shell_commands(ace, args):
     with pytest.raises(ValueError):
         await run_process(args, timeout=10)
     assert not ace.commands
+
+
+async def test_existing_ace_model_root_passed_without_copying(ace, tmp_path):
+    existing = tmp_path / "Existing models" / "ace"
+    existing.mkdir(parents=True)
+    weight = existing / "weight.bin"
+    weight.write_bytes(b"original weight")
+    data = tmp_path / "station"
+    worker = MusicWorker(GpuConfig(acemusic_models_dir=existing), GpuArbiter(RadioState()), data)
+    result = await worker.generate(request(), "warm piano")
+    serve, settings = next((a, opts) for a, opts in ace.commands if a[1] == "serve")
+    assert serve[serve.index("--models") + 1] == str(existing)
+    assert settings["env"]["HF_HUB_OFFLINE"] == "1"
+    assert result.is_file()
+    assert weight.read_bytes() == b"original weight"
+    assert not list(data.rglob("weight.bin"))
+
+
+async def test_missing_ace_model_root_stops_before_any_process(ace, tmp_path):
+    worker = MusicWorker(
+        GpuConfig(acemusic_models_dir=tmp_path / "missing"), GpuArbiter(RadioState()), tmp_path
+    )
+    with pytest.raises(ValueError, match="model directory"):
+        await worker.generate(request(), "warm piano")
+    assert not ace.commands

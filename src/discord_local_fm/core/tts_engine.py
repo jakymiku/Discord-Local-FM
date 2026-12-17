@@ -16,7 +16,7 @@ from statistics import fmean
 from tempfile import TemporaryDirectory
 from typing import Literal
 
-from discord_local_fm.config import AppConfig
+from discord_local_fm.config import AppConfig, check_model_reference
 from discord_local_fm.core.gpu_arbiter import GpuArbiter, run_process
 from discord_local_fm.core.models import DJPersona, GpuSlot, RadioMode
 
@@ -38,6 +38,7 @@ class TtsJob:
     voice_caption: str | None = None
     ref_wav: Path | None = None
     seconds: int | None = None
+    checkpoint_path: Path | None = None
 
     @property
     def mode(self) -> TtsMode:
@@ -61,15 +62,19 @@ async def _run_irodori(job: TtsJob) -> None:
         raise RuntimeError("Set IRODORI_INFER_PY to the absolute path of Irodori-TTS infer.py")
     if not python.is_absolute() or not python.is_file():
         raise RuntimeError("Set IRODORI_PYTHON to the absolute path of the Irodori Python binary")
-    if not re.fullmatch(r"[\w-]+/[\w-][\w.-]*", job.checkpoint, re.ASCII):
-        raise ValueError("Expected a cached Hugging Face checkpoint ID (owner/repo)")
+    if job.checkpoint_path is not None:
+        model_arg = f"--checkpoint={check_model_reference(job.checkpoint_path)}"
+    elif re.fullmatch(r"[\w-]+/[\w-][\w.-]*", job.checkpoint, re.ASCII):
+        model_arg = f"--hf-checkpoint={job.checkpoint}"
+    else:
+        raise ValueError("Expected a local checkpoint file or a cached Hugging Face ID")
 
     # Use --key=value for all external text so leading dashes cannot become CLI flags.
     args = [
         str(python),
         "-E",
         str(script),
-        f"--hf-checkpoint={job.checkpoint}",
+        model_arg,
         f"--text={job.text}",
         f"--style-caption={job.style_caption}",
         f"--output-wav={job.output_path.absolute()}",
@@ -225,6 +230,7 @@ class TtsEngine:
                     text=_REFERENCE_TEXT,
                     style_caption=dj.default_style_caption,
                     checkpoint=self.config.tts.full_checkpoint,
+                    checkpoint_path=self.config.tts.full_checkpoint_path,
                     output_path=path,
                     voice_caption=dj.voice_caption,
                     seconds=10,
@@ -283,15 +289,18 @@ class TtsEngine:
             if mode == "turbo":
                 ref = await self._reference_in_slot(dj)
                 checkpoint = self.config.tts.turbo_checkpoint
+                checkpoint_path = self.config.tts.turbo_checkpoint_path
             else:
                 _validate_text(dj.voice_caption)
                 ref = None
                 checkpoint = self.config.tts.full_checkpoint
+                checkpoint_path = self.config.tts.full_checkpoint_path
             result = await self._render(
                 TtsJob(
                     text=text,
                     style_caption=style,
                     checkpoint=checkpoint,
+                    checkpoint_path=checkpoint_path,
                     output_path=output_path,
                     voice_caption=dj.voice_caption if mode == "full" else None,
                     ref_wav=ref,
