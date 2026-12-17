@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from discord_local_fm.core.models import BatchSettings, DJPersona
+from discord_local_fm.core.models import BatchProfile, BatchSettings, DJPersona
 
 
 class UiConfig(BaseModel):
@@ -78,6 +78,16 @@ class AppConfig(BaseModel):
 def load_app_config(path: Path) -> AppConfig:
     with path.open("rb") as f:
         raw = tomllib.load(f)
+    batch = raw.get("batch")
+    if isinstance(batch, dict) and (profile := batch.get("profile", "balanced")) != "custom":
+        preset = BatchSettings.from_profile(BatchProfile(profile))
+        for k in ("tracks_per_batch", "announcements_per_batch"):
+            batch.setdefault(k, getattr(preset, k))
+        if any(
+            batch[k] != getattr(preset, k) for k in ("tracks_per_batch", "announcements_per_batch")
+        ):
+            # Preserve numerical overrides without displaying a misleading preset label.
+            batch["profile"] = "custom"
     return AppConfig.model_validate(raw)
 
 

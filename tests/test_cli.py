@@ -1,0 +1,75 @@
+"""Offline config validation through the normal CLI entry point."""
+
+from pathlib import Path
+
+from discord_local_fm.main import main
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_headless_checks_settings_without_starting_services(monkeypatch, capsys):
+    monkeypatch.chdir(ROOT)
+    assert main(["--headless"]) == 0
+    assert "設定確認OK" in capsys.readouterr().out
+
+
+def test_bad_config_does_not_echo_secret(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(ROOT)
+    wrong = tmp_path / "broken.toml"
+    wrong.write_text("test-token = secret-canary", encoding="utf-8")
+    assert main(["--check", "--config", str(wrong)]) == 2
+    assert "secret-canary" not in capsys.readouterr().err
+
+
+def test_controller_switches_shared_gpu_gate(monkeypatch):
+    from discord_local_fm.config import AppConfig
+    from discord_local_fm.core.controller import RadioController
+
+    monkeypatch.chdir(ROOT)
+    ctrl = RadioController(AppConfig(), {})
+    assert ctrl.gpu.state is ctrl.state
+    ctrl.set_gamemode(True)
+    assert ctrl.gpu.gamemode_enabled
+    ctrl.set_gamemode(False)
+    assert not ctrl.gpu.gamemode_enabled
+
+
+def test_explicit_missing_settings_do_not_silently_use_samples(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(ROOT)
+    path = tmp_path / "missing.toml"
+    assert main(["--check", "--config", str(path)]) == 2
+    assert str(path) in capsys.readouterr().err
+
+
+def test_default_cli_launches_local_tui(monkeypatch):
+    from discord_local_fm.tui import app
+
+    monkeypatch.chdir(ROOT)
+    seen = []
+
+    class FakeApp:
+        def __init__(self, controller):
+            seen.append(controller)
+
+        def run(self):
+            seen.append("ran")
+
+    monkeypatch.setattr(app, "RadioApp", FakeApp)
+    assert main([]) == 0
+    assert seen[1] == "ran"
+    assert set(seen[0].djs) == {"dj_1", "dj_2", "dj_3"}
+
+
+def test_batch_config_uses_preset_defaults_without_discarding_explicit_counts(tmp_path):
+    from discord_local_fm.config import load_app_config
+    from discord_local_fm.core.models import BatchProfile
+
+    path = tmp_path / "batch.toml"
+    path.write_text('[batch]\nprofile="low_load"\n', encoding="utf-8")
+    cfg = load_app_config(path)
+    assert cfg.batch.profile == BatchProfile.LOW_LOAD
+    assert cfg.batch.tracks_per_batch == 4
+    path.write_text('[batch]\nprofile="low_load"\ntracks_per_batch=3\n', encoding="utf-8")
+    cfg = load_app_config(path)
+    assert cfg.batch.profile == BatchProfile.CUSTOM
+    assert cfg.batch.tracks_per_batch == 3

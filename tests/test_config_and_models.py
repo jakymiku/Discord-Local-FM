@@ -1,7 +1,7 @@
 """Baseline tests for config loading, data models, and RadioController."""
 
-from pathlib import Path
 import unittest
+from pathlib import Path
 
 from discord_local_fm.config import load_app_config, load_dj_personas
 from discord_local_fm.core.controller import RadioController

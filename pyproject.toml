@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "24/7 local AI Discord FM radio station powered by ACE Music, PolyStrata, Irodori-TTS, and real-world intel."
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "discord.py[voice]>=2.4.0",
     "httpx>=0.28.0",
@@ -34,6 +34,7 @@ packages = ["src/discord_local_fm"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100

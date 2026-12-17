@@ -3,33 +3,33 @@
 from __future__ import annotations
 
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
 
-class LyricsMode(str, Enum):
+class LyricsMode(StrEnum):
     INSTRUMENTAL = "instrumental"
     AUTO = "auto"
     CUSTOM = "custom"
 
 
-class BatchProfile(str, Enum):
+class BatchProfile(StrEnum):
     RESPONSIVE = "responsive"
     BALANCED = "balanced"
     LOW_LOAD = "low_load"
     CUSTOM = "custom"
 
 
-class RadioMode(str, Enum):
+class RadioMode(StrEnum):
     REALTIME = "realtime"
     GAMEMODE = "gamemode"
     PREBAKING = "prebaking"
 
 
-class GpuSlot(str, Enum):
+class GpuSlot(StrEnum):
     IDLE = "idle"
     MUSIC = "slot_a_music"
     LLM = "slot_b_llm"

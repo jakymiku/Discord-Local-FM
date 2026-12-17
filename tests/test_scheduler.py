@@ -1,0 +1,226 @@
+"""Offline sequencing tests: no Discord connection or real GPU producers."""
+
+import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from discord_local_fm.config import AppConfig
+from discord_local_fm.core.controller import RadioController
+from discord_local_fm.core.models import (
+    BatchProfile,
+    BatchSettings,
+    ShowManifest,
+    ShowSegment,
+    TrackRequest,
+)
+from discord_local_fm.core.scheduler import Scheduler
+
+
+@pytest.fixture
+def radio() -> RadioController:
+    return RadioController(AppConfig(), {})
+
+
+def clip(root: Path, title: str, kind: str = "track") -> ShowSegment:
+    audio = root / ("tracks" if kind == "track" else "voices") / f"{title}.wav"
+    audio.parent.mkdir(exist_ok=True)
+    audio.write_bytes(b"offline fixture")
+    return ShowSegment(kind=kind, title=title, audio_path=audio)
+
+
+async def titles(scheduler: Scheduler, count: int) -> list[str]:
+    # Simulate the host finishing its prefetch before the current audio ends.
+    result = []
+    for _ in range(count):
+        await scheduler.prefetch()
+        result.append((await scheduler.next_segment()).title)
+    return result
+
+
+async def test_fifo_intro_and_track_preempt_prefetched_batch(radio, tmp_path):
+    batch = AsyncMock(return_value=[clip(tmp_path, "auto")])
+
+    async def render(req, intro):
+        assert req.requester in intro and (req.lyrics_theme or req.mood) in intro
+        return clip(tmp_path, "DJ-" + req.request_id, "announcement"), clip(
+            tmp_path, req.request_id
+        )
+
+    scheduler = Scheduler(radio, data_dir=tmp_path, batch_producer=batch, request_producer=render)
+    await scheduler.prefetch()
+    radio.queue_track(TrackRequest(request_id="A", requester="雪", mood="昼", lyrics_theme="桜"))
+    radio.queue_track(TrackRequest(request_id="B", requester="月", mood="夜"))
+    assert await titles(scheduler, 5) == ["DJ-A", "A", "DJ-B", "B", "auto"]
+    assert radio.state.queued_requests == 0
+    assert radio.state.current_track_title == "auto"
+    batch.assert_awaited_once()
+
+
+async def test_live_batch_configuration_and_news_substitution(radio, tmp_path):
+    seen = []
+
+    async def produce(settings: BatchSettings):
+        n = settings.tracks_per_batch
+        seen.append((n, settings.announcements_per_batch))
+        songs = [clip(tmp_path, f"song{i}") for i in range(n)]
+        for i in reversed(range(settings.announcements_per_batch)):
+            songs.insert(i + 1, clip(tmp_path, "DJ", "announcement"))
+        return songs
+
+    news = AsyncMock(return_value=clip(tmp_path, "news", "news"))
+    scheduler = Scheduler(radio, data_dir=tmp_path, batch_producer=produce, news_producer=news)
+    assert await titles(scheduler, 4) == ["song0", "DJ", "song1", "DJ"]
+    radio.set_batch(BatchProfile.RESPONSIVE)
+    assert await titles(scheduler, 2) == ["song0", "news"]
+    radio.set_batch(BatchProfile.LOW_LOAD)
+    assert await titles(scheduler, 7) == ["song0", "DJ", "song1", "DJ", "song2", "news", "song3"]
+    radio.set_batch(BatchProfile.CUSTOM, tracks=3, announcements=0)
+    assert await titles(scheduler, 3) == ["song0", "song1", "song2"]
+    assert seen == [(2, 2), (1, 1), (4, 2), (3, 0)]
+    assert news.await_count == 2
+    scheduler.request_news()
+    assert await titles(scheduler, 1) == ["news"]
+
+
+async def test_manual_news_waits_for_intro_song(radio, tmp_path):
+    radio.queue_track(TrackRequest(request_id="r", mood="jazz"))
+    scheduler = Scheduler(
+        radio,
+        data_dir=tmp_path,
+        request_producer=AsyncMock(
+            return_value=(clip(tmp_path, "intro", "announcement"), clip(tmp_path, "jazz"))
+        ),
+        news_producer=AsyncMock(return_value=clip(tmp_path, "weather", "news")),
+    )
+    assert await titles(scheduler, 1) == ["intro"]
+    scheduler.request_news()
+    assert await titles(scheduler, 2) == ["jazz", "weather"]
+
+
+async def test_repeat_least_recently_played_after_failure(radio, tmp_path):
+    scheduler = Scheduler(radio, data_dir=tmp_path, batch_producer=AsyncMock(side_effect=OSError))
+    assert await scheduler.next_segment() is None
+    for name in ("a", "b", "c"):
+        clip(tmp_path, name)
+    (tmp_path / "tracks" / "0.wav").touch()
+    (tmp_path / "tracks" / "0.m3u").write_bytes(b"playlist")
+    assert await titles(scheduler, 4) == ["a", "b", "c", "a"]
+    (tmp_path / "tracks" / "b.wav").unlink()
+    assert await titles(scheduler, 2) == ["c", "a"]
+
+
+async def test_incomplete_request_preserved_until_safe(radio, tmp_path):
+    request = radio.queue_track(TrackRequest(request_id="1", mood="jazz"))
+    clip(tmp_path, "backup")
+    intro = clip(tmp_path, "intro", "announcement")
+    song = ShowSegment(kind="track", title="new", audio_path=Path("tracks/new.wav"))
+    producer = AsyncMock(return_value=(intro, song))
+    scheduler = Scheduler(radio, data_dir=tmp_path, request_producer=producer)
+    assert await titles(scheduler, 1) == ["backup"]
+    assert radio.request_queue == [request]
+    clip(tmp_path, "new")
+    assert await titles(scheduler, 2) == ["intro", "new"]
+    assert not radio.request_queue
+
+
+async def test_prefetch_does_not_block_or_double_submit_and_request_arriving_wins(radio, tmp_path):
+    clip(tmp_path, "backup")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def render(settings):
+        started.set()
+        await release.wait()
+        return [clip(tmp_path, "auto")]
+
+    batch = AsyncMock(side_effect=render)
+    req = AsyncMock(return_value=(clip(tmp_path, "intro", "announcement"), clip(tmp_path, "song")))
+    scheduler = Scheduler(radio, data_dir=tmp_path, batch_producer=batch, request_producer=req)
+    async with asyncio.timeout(3):
+        pending = asyncio.create_task(scheduler.prefetch())
+        await started.wait()
+        assert await titles(scheduler, 1) == ["backup"]
+        radio.queue_track(TrackRequest(request_id="1", mood="jazz"))
+        release.set()
+        await pending
+    assert await titles(scheduler, 3) == ["intro", "song", "auto"]
+    batch.assert_awaited_once()
+    req.assert_awaited_once()
+
+
+async def test_game_mode_uses_only_manifest_or_existing_tracks(radio, tmp_path):
+    worker = AsyncMock(side_effect=AssertionError("producer in game mode"))
+    scheduler = Scheduler(
+        radio,
+        data_dir=tmp_path,
+        batch_producer=worker,
+        request_producer=worker,
+        news_producer=worker,
+    )
+    radio.queue_track(TrackRequest(request_id="1", mood="jazz"))
+    scheduler.request_news()
+    show = ShowManifest(
+        show_id="show_20261217_1300",
+        target_minutes=30,
+        dj_id="dj_1",
+        mood="jazz",
+        segments=[
+            clip(tmp_path, "DJ", "announcement"),
+            clip(tmp_path, "song"),
+        ],
+    )
+    for item in show.segments:
+        item.audio_path = item.audio_path.relative_to(tmp_path)
+    (tmp_path / "shows").mkdir()
+    (tmp_path / "shows" / f"{show.show_id}.json").write_text(show.model_dump_json(), "utf-8")
+    radio.set_gamemode(True, show.show_id)
+    await scheduler.prefetch()
+    assert await titles(scheduler, 4) == ["DJ", "song", "DJ", "song"]
+    radio.set_gamemode(True, "show_20261217_1301")
+    assert await titles(scheduler, 1) == ["song"]
+    radio.set_gamemode(True)
+    assert await titles(scheduler, 1) == ["song"]
+    assert radio.get_status().queued_requests == 1
+    worker.assert_not_called()
+
+
+async def test_game_mode_during_request_does_not_consume_or_play_intro(radio, tmp_path):
+    request = radio.queue_track(TrackRequest(request_id="1", mood="jazz"))
+
+    async def switch(req, intro):
+        radio.set_gamemode(True)
+        return clip(tmp_path, "intro", "announcement"), clip(tmp_path, "ready")
+
+    scheduler = Scheduler(radio, data_dir=tmp_path, request_producer=switch)
+    assert await titles(scheduler, 1) == ["ready"]
+    assert radio.request_queue == [request]
+
+
+async def test_invalid_show_id_never_reaches_loader(radio, tmp_path):
+    loader = Mock()
+    scheduler = Scheduler(radio, data_dir=tmp_path, show_loader=loader)
+    radio.set_gamemode(True, "../../private")
+    with pytest.raises(ValueError, match="Invalid show ID"):
+        await scheduler.next_segment()
+    loader.assert_not_called()
+
+
+async def test_lane_warm_start_never_waits_for_render_but_cold_start_can(radio, tmp_path):
+    gate = asyncio.Event()
+
+    async def delayed(settings):
+        await gate.wait()
+        return [clip(tmp_path, "generated")]
+
+    batch = AsyncMock(side_effect=delayed)
+    scheduler = Scheduler(radio, data_dir=tmp_path, batch_producer=batch)
+    clip(tmp_path, "existing")
+    async with asyncio.timeout(2):
+        assert (await scheduler.next_segment()).title == "existing"
+    batch.assert_not_called()
+    (tmp_path / "tracks" / "existing.wav").unlink()
+    gate.set()
+    assert (await scheduler.next_segment()).title == "generated"
+    batch.assert_awaited_once()

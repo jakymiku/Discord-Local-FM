@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from discord_local_fm.config import AppConfig
+from discord_local_fm.core.gpu_arbiter import GpuArbiter
 from discord_local_fm.core.models import (
     BatchProfile,
     BatchSettings,
     DJPersona,
     ListenerMail,
-    RadioMode,
     RadioState,
     TrackRequest,
 )
@@ -20,7 +20,10 @@ class RadioController:
     def __init__(self, config: AppConfig, djs: dict[str, DJPersona]) -> None:
         self.config = config
         self.djs = djs
-        self.state = RadioState(batch=config.batch)
+        self.state = RadioState(batch=config.batch.model_copy())
+        if djs and self.state.active_dj_id not in djs:
+            self.state.active_dj_id = next(iter(djs))
+        self.gpu = GpuArbiter(self.state)
         self.request_queue: list[TrackRequest] = []
         self.mail_queue: list[ListenerMail] = []
 
@@ -43,7 +46,9 @@ class RadioController:
         if profile == BatchProfile.CUSTOM:
             self.state.batch = BatchSettings(
                 profile=BatchProfile.CUSTOM,
-                tracks_per_batch=tracks if tracks is not None else self.state.batch.tracks_per_batch,
+                tracks_per_batch=(
+                    tracks if tracks is not None else self.state.batch.tracks_per_batch
+                ),
                 announcements_per_batch=(
                     announcements
                     if announcements is not None
@@ -55,7 +60,7 @@ class RadioController:
         return self.state.batch
 
     def set_gamemode(self, enabled: bool, show_id: str | None = None) -> RadioState:
-        self.state.mode = RadioMode.GAMEMODE if enabled else RadioMode.REALTIME
+        self.gpu.set_gamemode(enabled)
         self.state.active_show_id = show_id if enabled else None
         return self.state
 

@@ -1,0 +1,125 @@
+"""No live services, binaries, or user's cache needed."""
+
+import asyncio
+from collections import Counter
+
+import httpx
+import pytest
+
+from discord_local_fm.config import IntelConfig
+from discord_local_fm.core.intel_fetcher import IntelFetcher
+
+_FEED = """<rss><channel><item>
+<title>ゲームショウ開催</title>
+<link>http://127.0.0.1/private</link>
+<description><![CDATA[<p>新作発表。</p><script>unsafe()</script>[pause] @everyone
+https://bad.example/ \u202e]]></description></item></channel></rss>"""
+
+
+async def test_partial_results_no_follow_and_persisted_playback_ack(tmp_path):
+    urls = []
+
+    def reply(request):
+        url = request.url
+        urls.append(str(url))
+        if url.path.endswith("130000.json"):
+            return httpx.Response(200, json={"targetArea": "東京都", "text": "晴れ"})
+        if url.path.endswith("map.json"):
+            return httpx.Response(200, json=[{"headlineText": "北海道で大雨警報"}])
+        if url.path.endswith(".xml"):
+            return httpx.Response(200, text=_FEED)
+        if url.path == "/search":
+            assert url.params["format"] == "json"
+            return httpx.Response(
+                200,
+                json={
+                    "results": [{"title": "ゲームショウ開催", "url": "http://127.0.0.1/private"}]
+                },
+            )
+        if url.path == "/scrape" and "jartic" in url.params["url"]:
+            return httpx.Response(200, json={"markdown": "東名高速 通行止め"})
+        raise httpx.ReadTimeout("offline")
+
+    async def render(url):
+        if "traininfo.jreast" in url:
+            return "<tr><td>東北新幹線</td><td>運転見合わせ</td></tr>"
+        raise RuntimeError("unavailable")
+
+    options = dict(cache_dir=tmp_path, transport=httpx.MockTransport(reply), render=render)
+    fetcher = IntelFetcher(IntelConfig(), **options)
+    items = await fetcher.fetch()
+    assert {x.category for x in items} >= {"weather", "rail", "highway"}
+    assert {x.summary for x in items if x.category == "weather"} == {"晴れ", "北海道で大雨警報"}
+    assert not any("private" in url or "bad.example" in url for url in urls)
+    news = [x for x in items if x.title == "ゲームショウ開催"]
+    assert len(news) == 1 and news[0].summary == "新作発表。"
+    assert len(news[0].source_hash) == 64
+    calls = len(urls)
+    assert await fetcher.fetch() == items
+    fetcher.mark_read(news[0])
+    reopened = IntelFetcher(IntelConfig(), **options)
+    assert await reopened.fetch() == [x for x in items if x != news[0]]
+    assert len(urls) == calls
+
+
+async def test_cadence_and_single_refresh_for_concurrent_readers(tmp_path):
+    calls = Counter()
+    now = 0
+
+    def reply(request):
+        url = request.url
+        if url.path.endswith("130000.json"):
+            calls["weather"] += 1
+            return httpx.Response(200, json={"targetArea": "東京", "text": "雨"})
+        if url.path.endswith(".xml"):
+            calls[url.path] += 1
+            return httpx.Response(200, text=_FEED.replace("ゲームショウ開催", url.path))
+        if url.path == "/search":
+            calls["traffic" if "全国" in url.params["q"] else "news"] += 1
+        return httpx.Response(503)
+
+    fetcher = IntelFetcher(
+        IntelConfig(), transport=httpx.MockTransport(reply), cache_dir=tmp_path, clock=lambda: now
+    )
+    first, second = await asyncio.gather(fetcher.fetch(), fetcher.fetch())
+    assert first == second
+    assert {item.category for item in first} == {"weather", "general", "game", "tech", "ai"}
+    for instant, counts in [(0, (1, 2, 4)), (900, (1, 4, 4)), (1200, (1, 4, 8)), (1800, (2, 6, 8))]:
+        now = instant
+        await fetcher.fetch()
+        assert (calls["weather"], calls["traffic"], calls["news"]) == counts
+
+
+async def test_unsafe_and_failed_sources_are_isolated(tmp_path):
+    (tmp_path / "intel.json").write_text("broken")
+    requested = []
+
+    async def reply(request):
+        url = request.url
+        requested.append(str(url))
+        if url.path.endswith("130000.json"):
+            await asyncio.sleep(1)
+        if url.path.endswith("016000.json"):
+            return httpx.Response(200, json={"targetArea": "北海道", "text": "雪"})
+        if url.path.endswith("270000.json"):
+            return httpx.Response(200, json={"targetArea": "大阪", "text": "a" * 600_000})
+        if url.path.endswith("index.xml"):
+            return httpx.Response(200, text='<!DOCTYPE rss [<!ENTITY x "payload">]>' + _FEED)
+        return httpx.Response(302, headers={"Location": "https://evil.example/"})
+
+    fetcher = IntelFetcher(
+        IntelConfig(news_categories=["game", "https://evil.example/"]),
+        cache_dir=tmp_path,
+        transport=httpx.MockTransport(reply),
+        timeout=0.2,
+    )
+    assert [x.title for x in await fetcher.fetch()] == ["北海道"]
+    assert all("evil.example" not in url for url in requested)
+
+
+def test_reject_untrusted_configuration(tmp_path):
+    for url in ("https://bad.example", "http://127.0.0.1@bad.example", "http://localhost/go"):
+        with pytest.raises(ValueError):
+            IntelFetcher(IntelConfig(rustxng_url=url), cache_dir=tmp_path)
+    with pytest.raises(ValueError):
+        IntelFetcher(IntelConfig(lightpanda_bin="untrusted.cmd"), enable_lightpanda=True)

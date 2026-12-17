@@ -2,9 +2,9 @@
 
 ローカルAI（音楽生成・LLM・日本語TTS）とリアルタイム情報取得を組み合わせた、24時間自律稼働型の Discord FMラジオ局システム。
 
-> 現在開発初期フェーズです。詳細な設計・Phase別ロードマップは [PLAN.md](PLAN.md) を参照してください。
+> 現在はオフラインで開発・確認する段階です。Discordへの接続や実モデルの常駐・放送はまだ有効にしていません。詳細は [PLAN.md](PLAN.md) を参照してください。
 
-## 主な特徴
+## 目標とする機能
 
 - **無限音楽生成（ACE Music v1 Flash）**: `old-pgmrs-will/AceRadio` のヘッドレス生成ループをベースに、インスト曲・おまかせ歌詞（LLM自動作詞）・任意歌詞の3モードに対応
 - **AI DJトーク（PolyStrata + Irodori-TTS v5）**: `Qwen4-35B-A3B-Enpitsu-JA-v2.1` がDJペルソナ・話し方・Irodoriタグ付き台本を生成。残り再生時間と実測RTFに応じて **フルモデル（voice_caption）** と **ターボモデル（MeanFlow + ref.wav）** を自動切替
@@ -13,24 +13,32 @@
 - **プリベイク（作り置き）＆ゲームモード**: 指定分数分の番組を一括生成して保存し、PCゲーム中は **GPU使用率0%・VRAM 0MB** で完成済み番組を連続配信
 - **3系統の操作インターフェース**: 矢印キー操作のCLI（Textual TUI / `--headless` 対応）、Discordスラッシュコマンド（＋長文歌詞用Modal）、MCPサーバー（`stdio` / `Streamable HTTP`）が共通の `RadioController` を操作
 
-## クイックスタート（準備）
+## ローカルで試す
 
-1. 設定テンプレートをコピーして編集:
-   ```powershell
-   copy .env.example .env
-   copy config.example.toml config.toml
-   copy config\djs.example.toml config\djs.toml
-   ```
-2. 依存パッケージを同期（Python 3.12+ / `uv`）:
-   ```powershell
-   uv sync
-   ```
-3. 起動（実装完了後）:
-   ```powershell
-   uv run dlfm
-   # ヘッドレス起動の場合
-   uv run dlfm --headless
-   ```
+Python 3.12+ と `uv` を使います。設定ファイルが未作成でもサンプルを読み込みます。
+この段階の起動・テストにDiscordトークンやモデルのダウンロードは不要です。
+
+```powershell
+uv sync --locked --extra dev
+uv run dlfm --check    # 設定とDJプリセットの読み込みだけ確認
+uv run dlfm            # ローカル操作画面（Discord未接続）
+uv run pytest
+uv run ruff check src tests
+```
+
+`--headless` は現段階では `--check` と同じく設定確認のみです。
+本番に使うトークン、`.env`、個人の音源や設定はコミットしないでください。
+
+## この段階で確認できること
+
+- ローカル操作画面：曲のリクエスト登録、DJ・バッチ設定・ゲームモードの切り替え。設定変更とキューは終了時に消えます。
+- 生成の土台：音楽・読み上げ・台本生成のアダプターと、ジョブを同時にGPUへ投入しない制御。ゲームモードは新規生成を止めます。
+- 配信の土台：編成、作り置き番組、ローカル音源のミックス。Discordへの音声送信とMCPは未統合です。
+
+Linux上のオフラインテストは、外部モデル・ニュース源・Discordをモックまたは未接続のまま実行します。
+GPU使用量の「ゼロ」は、Discord Local FMが管理する生成プロセスが停止した状態を指す目標です。
+OSや他アプリのGPU使用量までゼロにするものではありません。
+Windows実機でのCLI互換性・モデルのアンロード・長時間運転は未検証です。
 
 ## クレジット・関連OSS
 
