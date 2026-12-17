@@ -65,6 +65,7 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "send", lambda *_: pytest.fail("unexpected HTTP"))
     state = SimpleNamespace(
         cfg=cfg,
+        dj=DJ,
         data=tmp_path / "音声 & data",
         seen=[],
         fallback=False,
@@ -85,7 +86,7 @@ def rig(tmp_path, monkeypatch):
             state.seen.append("unloaded")
 
     async def generate(self, dj, batch, mood, *, requests):
-        assert dj == DJ and batch.profile == BatchProfile.RESPONSIVE
+        assert dj == state.dj and batch.profile == BatchProfile.RESPONSIVE
         assert len(requests) == 1 and requests[0].mood == mood
         assert requests[0].lyrics_mode == LyricsMode.INSTRUMENTAL
         return BatchPlan(
@@ -109,9 +110,14 @@ def rig(tmp_path, monkeypatch):
 
     async def speak(job):
         assert state.gate.owns_slot(GpuSlot.TTS) and job.mode == "full"
-        assert job.text == "こんにちは。" and job.style_caption == "やさしく"
+        if job.ref_wav is None:
+            assert job.style_caption is None and job.voice_caption == DJ.voice_caption
+            state.seen.append("ref")
+        else:
+            assert job.text == "[pause]こんにちは。" and job.style_caption == "やさしく"
+            state.ref_wav = job.ref_wav
+            state.seen.append("tts")
         assert job.checkpoint_path == cfg.tts.full_checkpoint_path
-        state.seen.append("tts")
         _tone(job.output_path, 0.5)
 
     original = smoke.build_local_runtime
@@ -136,13 +142,13 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(MusicWorker, "_generate", music)
     monkeypatch.setattr(smoke, "build_local_runtime", build)
     monkeypatch.setattr(smoke, "run_process", ffmpeg)
-    state.run = lambda: smoke.run_smoke(cfg, {"demo": DJ}, data_dir=state.data)
+    state.run = lambda: smoke.run_smoke(cfg, {"demo": state.dj}, data_dir=state.data)
     return state
 
 
 async def test_smoke_order_isolation_and_private_summary(rig):
     result = await rig.run()
-    assert rig.seen == ["llm", "unloaded", "music", "tts", "mix"]
+    assert rig.seen == ["llm", "unloaded", "music", "ref", "tts", "mix"]
     assert result["ok"] and result["llm_mode"] == "managed"
     assert result["tts_mode"] == "full" and result["tts_rtf"] >= 0
     assert result["music_duration_sec"] == 30
@@ -154,6 +160,22 @@ async def test_smoke_order_isolation_and_private_summary(rig):
     assert all(path.is_relative_to(rig.data / "cache/smoke") for path in files)
     assert files == {p for p in rig.data.rglob("*") if p.is_file()}
     assert (await rig.run())["mix"] != result["mix"]
+
+
+async def test_smoke_uses_explicit_reference_in_place_only_inside_refs(rig):
+    ref = rig.data / "refs" / "custom.wav"
+    ref.parent.mkdir(parents=True)
+    _tone(ref, 1)
+    original = ref.read_bytes()
+    rig.dj = DJ.model_copy(update={"ref_wav_path": ref})
+    assert (await rig.run())["ok"]
+    assert rig.ref_wav == ref and "ref" not in rig.seen
+    assert ref.read_bytes() == original
+
+    outside = ref.rename(rig.data / ref.name)
+    rig.dj = DJ.model_copy(update={"ref_wav_path": outside})
+    with pytest.raises(smoke.SmokeError, match="Irodori"):
+        await rig.run()
 
 
 def test_cli_reports_actual_shorter_song_and_masks_errors(rig, tmp_path, capsys):
@@ -258,3 +280,10 @@ async def test_smoke_real_ffmpeg_on_local_synthetic_audio(rig, monkeypatch):
     monkeypatch.setattr(smoke, "run_process", run_process)
     result = await rig.run()
     assert result["music_duration_sec"] == 30 and result["mix_duration_sec"] == 0.5
+
+
+def test_short_line_preserves_only_safe_leading_tag():
+    tag = "[calm, measured narration]"
+    assert smoke._short_japanese_line(tag + "Hi!今[pause]夜。次。") == tag + "今夜。"
+    assert smoke._short_japanese_line("[soft-spoken]" + "音" * 80) == "[soft-spoken]" + "音" * 64
+    assert smoke._short_japanese_line("[BAD=1]音楽です。") == "音楽です。"

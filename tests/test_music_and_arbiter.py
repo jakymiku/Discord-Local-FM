@@ -1,12 +1,16 @@
 """No ACE installation, network connection, models or GPU needed."""
 
 import asyncio
+import json
+import os
+import stat
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from discord_local_fm.config import GpuConfig
+from discord_local_fm.config import GpuConfig, load_app_config
 from discord_local_fm.core import music_worker
 from discord_local_fm.core.gpu_arbiter import GameModeError, GpuArbiter, run_process
 from discord_local_fm.core.models import GpuSlot, LyricsMode, RadioMode, RadioState, TrackRequest
@@ -396,3 +400,234 @@ async def test_missing_ace_model_root_stops_before_any_process(ace, tmp_path):
     with pytest.raises(ValueError, match="model directory"):
         await worker.generate(request(), "warm piano")
     assert not ace.commands
+
+
+async def test_explicit_cli_overrides_native_filename(ace, tmp_path):
+    cfg = GpuConfig(acemusic_bin="am-server.exe", acemusic_backend="acemusic_cli")
+    await MusicWorker(cfg, GpuArbiter(RadioState()), tmp_path).generate(request(), "jazz")
+    assert [args[1] for args, _ in ace.commands] == ["ps", "serve", "run", "service"]
+
+
+class NativeServer:
+    def __init__(self, root):
+        self.models = {}
+        for role in ("lm", "dit", "decoder"):
+            path = root / f"ACE-Music-V1-Flash-{role}-Q8_0.gguf"
+            path.write_bytes(b"fixture")
+            self.models[role] = path
+        self.commands = []
+        self.requests = []
+        self.processes = []
+        self.polling = asyncio.Event()
+        self.failure = None
+        self.data = root / "station"
+        self.worker = MusicWorker(
+            GpuConfig(acemusic_bin="AM-Server.exe", acemusic_models_dir=root),
+            GpuArbiter(RadioState()),
+            self.data,
+            transport=httpx.MockTransport(self.handle),
+        )
+
+    async def spawn(self, *args, **options):
+        assert self.worker.arbiter.state.active_gpu_slot == GpuSlot.MUSIC
+        self.commands.append((args, options))
+        self.processes.append(Process())
+        return self.processes[-1]
+
+    async def handle(self, req):
+        assert self.processes[-1].returncode is None
+        assert str(req.url).startswith("http://127.0.0.1:43100/")
+        route = (req.method, req.url.raw_path.decode())
+        self.requests.append(route)
+        if route == ("GET", "/health"):
+            return httpx.Response(200, json={"status": "ok"})
+        if route == ("GET", "/props"):
+            props = {role: str(path) for role, path in self.models.items()}
+            if self.failure != "defaults":
+                props["defaults"] = {}
+            if self.failure == "identity":
+                props["dit"] = "foreign.gguf"
+            return httpx.Response(200, json=props)
+        if route == ("POST", "/synth"):
+            self.payload = json.loads(req.content)
+            self.polling.clear()
+            return httpx.Response(200, json={"id": "ab42"})
+        if route == ("GET", "/job?id=ab42"):
+            if self.failure == "exit":
+                self.processes[-1].exit(1)
+                return httpx.Response(200, json={"status": "running"})
+            if self.failure in ("failed", "cancelled"):
+                return httpx.Response(200, json={"status": self.failure})
+            if self.polling.is_set():
+                return httpx.Response(200, json={"status": "done"})
+            self.polling.set()
+            if self.failure in ("gamemode", "timeout"):
+                await asyncio.Event().wait()
+            return httpx.Response(200, json={"status": "running"})
+        if route == ("POST", "/job?id=ab42&cancel=1"):
+            raise httpx.ConnectError("cancel unavailable")
+        assert route == ("GET", "/job?id=ab42&stream=0")
+        assert len(list((self.data / "tracks").glob("*.mp3"))) == len(self.commands) - 1
+        mime = "text/html" if self.failure == "mime" else "audio/mpeg"
+        audio = b"" if self.failure == "empty" else b"ID3-audio"
+        return httpx.Response(200, content=audio, headers={"Content-Type": mime})
+
+
+@pytest.fixture
+def native(tmp_path, monkeypatch):
+    server = NativeServer(tmp_path)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", server.spawn)
+    monkeypatch.setattr(music_worker, "_unused_port", lambda: 43100)
+    return server
+
+
+async def test_native_modes_and_numbering(native, tmp_path, monkeypatch):
+    config = tmp_path / "radio.toml"
+    config.write_text('[gpu]\nacemusic_extra_lib_dirs = ["cuda 13", "bin"]\n')
+    dirs = load_app_config(config).gpu.acemusic_extra_lib_dirs
+    assert dirs == [tmp_path / "cuda 13", tmp_path / "bin"]
+    for directory in dirs:
+        directory.mkdir()
+    monkeypatch.setenv("DISCORD_TOKEN", "secret")
+    monkeypatch.setenv("DLFM_MCP_AUTH_TOKEN", "secret")
+    worker = native.worker
+    cfg = worker.config
+    cfg.acemusic_extra_lib_dirs = dirs
+    cfg.acemusic_device = "CUDA0"
+    cfg.acemusic_mp3_bitrate = 192
+    for index, mode in enumerate(LyricsMode, 1):
+        req = request(mode)
+        path = await worker.generate(req, "jazz", lyrics="auto song", seed=42)
+        assert path == native.data / f"tracks/{index:04d}-s42.mp3"
+        assert path.read_bytes() == b"ID3-audio"
+        assert native.processes[-1].reaped
+        args, opts = native.commands[-1]
+        assert args[:7] == (
+            cfg.acemusic_bin,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "43100",
+            "--max-batch",
+            "1",
+        )
+        assert ("--low-vram" in args) == cfg.acemusic_low_vram
+        assert args[args.index("--device") + 1] == "CUDA0"
+        for role, model in native.models.items():
+            assert args[args.index(f"--{role}") + 1] == str(model)
+        env = opts["env"]
+        assert not opts["shell"]
+        assert env["PATH"] == os.pathsep.join([*map(str, dirs), os.environ["PATH"]])
+        assert env["HF_HUB_OFFLINE"] == env["TRANSFORMERS_OFFLINE"] == "1"
+        assert "DISCORD_TOKEN" not in env and "DLFM_MCP_AUTH_TOKEN" not in env
+        assert native.requests == [
+            ("GET", "/health"),
+            ("GET", "/props"),
+            ("POST", "/synth"),
+            ("GET", "/job?id=ab42"),
+            ("GET", "/job?id=ab42"),
+            ("GET", "/job?id=ab42&stream=0"),
+        ]
+        native.requests.clear()
+        instrumental = mode == LyricsMode.INSTRUMENTAL
+        lyrics = "" if instrumental else req.lyrics_text or "auto song"
+        assert native.payload == {
+            "caption": "jazz, instrumental" if instrumental else "jazz",
+            "lyrics": lyrics,
+            "duration": 90.0,
+            "seed": 42,
+            "lm_seed": 42,
+            "streaming": False,
+            "output_format": "mp3",
+            "mp3_bitrate": 192,
+        }
+        saved = native.data / f"lyrics/{path.stem}.txt"
+        if instrumental:
+            assert not saved.exists()
+        else:
+            assert saved.read_text(encoding="utf-8") == lyrics
+        cfg.acemusic_backend = "am_server"
+        cfg.acemusic_bin = "renamed.exe"
+        cfg.acemusic_low_vram = False
+
+
+@pytest.mark.parametrize("redirect", ["weight", "library"])
+async def test_native_rejects_reparse_points(native, tmp_path, monkeypatch, redirect):
+    library = tmp_path / "cuda"
+    library.mkdir()
+    native.worker.config.acemusic_extra_lib_dirs = [library]
+    unsafe = native.models["lm"] if redirect == "weight" else library
+    original = Path.lstat
+
+    def lstat(path):
+        info = original(path)
+        if path == unsafe:
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT
+            )
+        return info
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    with pytest.raises(ValueError):
+        await native.worker.generate(request(), "jazz")
+    assert not native.commands
+
+
+@pytest.mark.parametrize("bad", ["missing", "duplicate", "empty", "device", "relative", "file"])
+async def test_native_invalid_inputs_before_spawn(native, tmp_path, bad):
+    cfg = native.worker.config
+    if bad == "missing":
+        native.models["lm"].unlink()
+    elif bad == "duplicate":
+        (tmp_path / "other-decoder-Q8.gguf").write_bytes(b"x")
+    elif bad == "empty":
+        native.models["dit"].write_bytes(b"")
+    elif bad == "device":
+        cfg.acemusic_device = "CUDA0 --host"
+    else:
+        cfg.acemusic_extra_lib_dirs = [
+            Path("relative") if bad == "relative" else native.models["lm"]
+        ]
+    with pytest.raises(ValueError):
+        await native.worker.generate(request(), "jazz")
+    assert not native.commands
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "identity",
+        "exit",
+        "defaults",
+        "failed",
+        "cancelled",
+        "empty",
+        "mime",
+        "large",
+        "gamemode",
+        "timeout",
+    ],
+)
+async def test_native_cleanup(native, failure, monkeypatch):
+    native.failure = failure
+    worker = native.worker
+    if failure == "large":
+        monkeypatch.setattr(music_worker, "_MAX_MP3_BYTES", 4)
+    if failure == "timeout":
+        worker.generation_timeout = 0.1
+    task = asyncio.create_task(worker.generate(request(LyricsMode.CUSTOM), "jazz"))
+    if failure == "gamemode":
+        await asyncio.wait_for(native.polling.wait(), 3)
+        worker.arbiter.set_gamemode(True)
+        await worker.arbiter.wait_idle()
+    expected = {"gamemode": GameModeError, "timeout": TimeoutError}.get(failure, RuntimeError)
+    with pytest.raises(expected):
+        await task
+    if failure in ("identity", "defaults"):
+        assert native.requests == [("GET", "/health"), ("GET", "/props")]
+    if failure in ("gamemode", "timeout"):
+        assert native.requests[-1] == ("POST", "/job?id=ab42&cancel=1")
+    assert native.processes[0].reaped
+    assert worker.arbiter.state.active_gpu_slot == GpuSlot.IDLE
+    for folder in ("tracks", "lyrics"):
+        assert not list((native.data / folder).iterdir())

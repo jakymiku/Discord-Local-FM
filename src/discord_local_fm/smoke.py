@@ -42,11 +42,13 @@ def _workspace(data_dir: Path) -> Path:
 
 def _short_japanese_line(text: str) -> str:
     # Bound the utterance without cutting an Irodori delivery tag in half.
+    first = re.match(r"\s*(\[[a-z, -]+\])", text)
+    leading_tag = first[1] if first else ""
     plain = re.sub(r"\[[^\]]*\]", "", text)
     for sentence in re.split(r"(?<=[。！？!?])", plain):
         line = sentence.strip()[:64]
         if re.search(r"[ぁ-んァ-ヶ一-龯]", line):
-            return line
+            return f"{leading_tag}{line}"
     raise SmokeError("--smoke: LLM が日本語のトークを返しませんでした。")
 
 
@@ -145,6 +147,12 @@ async def run_smoke(
             voices = root / "voices"
             if voices.is_symlink() or voices.is_junction():
                 raise ValueError
+            # Keep generated references private to this smoke run.
+            runtime.tts.refs_dir = (
+                (data_dir / "refs").resolve()
+                if dj.ref_wav_path is not None
+                else Path(scratch) / "refs"
+            )
             speech = await runtime.tts.synthesize(
                 line,
                 dj,

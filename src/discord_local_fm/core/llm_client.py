@@ -224,6 +224,8 @@ class LLMClient:
             "歌なしの曲は instrumental と明記。トークは300文字以内、改行なし。"
             f"通常の話し方: {clean_text(dj.default_style_caption, 100)}。"
             f"報道時の話し方: {clean_text(dj.news_style_caption, 100)}。"
+            "style_caption には話し方・テンポ・感情だけを書き、"
+            "録音音質や放送エフェクト（ラジオ越し、FM風など）は書かない。"
             f"Irodori-TTS v5 のタグは次から必要なものだけ1本3個まで: {' '.join(TAGS)}。"
         )
         data = {

@@ -1,6 +1,7 @@
 """Offline show planning, real GPU gate + mocked audio, and local pack validation."""
 
 import asyncio
+import os
 import wave
 from datetime import datetime
 from pathlib import Path
@@ -104,7 +105,7 @@ def rig(tmp_path):
     async def speech(job):
         assert state.active_gpu_slot == GpuSlot.TTS
         assert job.mode == "full"
-        events.append(job.style_caption)
+        events.append("ref" if job.ref_wav is None else job.style_caption)
         _wav(job.output_path)
 
     tts = TtsEngine(config, gpu, runner=speech, refs_dir=tmp_path / "refs")
@@ -121,7 +122,9 @@ async def test_three_passes_full_tts_and_playback_order(rig, tmp_path):
         progress.append((stage, done, total))
 
     manifest = await baker.bake(DJ, "夜", progress=report)
-    assert events == ["llm"] + ["music"] * 4 + ["ゆっくり", "ゆっくり", "はっきり", "ゆっくり"]
+    assert events == ["llm"] + ["music"] * 4 + [
+        "ref", "ゆっくり", "ゆっくり", "はっきり", "ゆっくり"
+    ]
     assert progress == [("llm", 1, 1)] + [
         (stage, i, 4) for stage in ("music", "tts") for i in range(1, 5)
     ]
@@ -219,7 +222,14 @@ async def test_atomic_no_clobber_and_publish_failure(rig, tmp_path, monkeypatch)
     assert second.show_id.startswith(f"{first.show_id}_")
     assert baker.load(first.show_id) == first
     assert baker.load(second.show_id) == second
-    monkeypatch.setattr(Path, "hardlink_to", Mock(side_effect=OSError("disk error")))
+    publish = "rename" if os.name == "nt" else "hardlink_to"
+    collisions = Mock(side_effect=FileExistsError)
+    monkeypatch.setattr(Path, publish, collisions)
+    with pytest.raises(FileExistsError, match="unique show ID"):
+        await baker.bake(DJ, "昼")
+    assert collisions.call_count == 4
+    assert len(list((tmp_path / "shows").iterdir())) == 2
+    monkeypatch.setattr(Path, publish, Mock(side_effect=OSError("disk error")))
     with pytest.raises(OSError, match="disk error"):
         await baker.bake(DJ, "昼")
     assert len(list((tmp_path / "shows").iterdir())) == 2

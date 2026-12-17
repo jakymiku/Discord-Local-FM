@@ -84,8 +84,12 @@ def rig(tmp_path, monkeypatch):
 
     async def talk(job):
         assert controller.state.active_gpu_slot == GpuSlot.TTS
-        events.append("tts")
-        speech.append(job)
+        if job.ref_wav is None:
+            assert job.mode == "full" and job.style_caption is None
+            events.append("ref")
+        else:
+            events.append("tts")
+            speech.append(job)
         wav(job.output_path)
 
     monkeypatch.setattr(LLMSession, "run_in_slot", server)
@@ -161,7 +165,7 @@ async def test_live_batch_then_music_only_and_mail(rig):
     ]
     assert ready[2].bgm_path == ready[1].audio_path
     assert ready[5].bgm_path == ready[4].audio_path
-    assert rig.events == ["llm"] + ["music"] * 4 + ["tts"] * 2
+    assert rig.events == ["llm"] + ["music"] * 4 + ["ref", "tts", "tts"]
     assert all(song[1] == 95 for song in rig.songs)
     assert rig.runtime.llm.generate_batch.await_args.kwargs["mails"] == [mail]
     assert rig.radio.get_status().queued_mails == 0
@@ -263,7 +267,7 @@ async def test_prebake_single_lease_then_game_pack(rig):
     await rig.queue.prefetch()
     assert (await rig.queue.next_segment()).title == "曲0"
     assert (await rig.queue.next_segment()).tts_engine == "full"
-    assert rig.events == ["llm", "music", "music", "tts", "tts"]
+    assert rig.events == ["llm", "music", "music", "ref", "tts", "tts"]
     rig.runtime.intel.fetch.assert_not_awaited()
 
 

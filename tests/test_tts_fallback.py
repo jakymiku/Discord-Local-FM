@@ -1,6 +1,7 @@
 """No Irodori installation, network, model, GPU or real-time sleeps required."""
 
 import asyncio
+import math
 import struct
 import wave
 from pathlib import Path
@@ -74,9 +75,10 @@ async def test_boundary_and_actual_rtf(tmp_path: Path, dj: DJPersona) -> None:
     assert result.rtf == engine.arbiter.state.last_tts_rtf == 0.4
     assert engine.arbiter.state.last_tts_mode == "full"
     assert engine.mean_rtf("turbo") is None
-    (job,) = runner.jobs
+    basis, job = runner.jobs
+    assert basis.voice_caption == dj.voice_caption and basis.ref_wav is None
     assert job.text == TEXT and job.style_caption == dj.news_style_caption
-    assert job.voice_caption == dj.voice_caption and job.ref_wav is None
+    assert job.voice_caption is None and job.ref_wav == engine.refs_dir / "ref_dj_1.wav"
     assert job.checkpoint == engine.config.tts.full_checkpoint
     assert job.seconds is None  # do not stretch a talk to its estimated duration
     assert engine.select_mode(duration_sec=20, remaining_sec=33) == "full"
@@ -94,7 +96,8 @@ async def test_time_pressure_and_urgent_share_one_reference(tmp_path: Path, dj: 
     ref = tmp_path / "refs/ref_dj_1.wav"
     assert await engine.ensure_reference(dj) == ref and ref.is_file()
     basis, *talks = runner.jobs
-    assert basis.mode == "full" and basis.seconds == 10 and basis.voice_caption == dj.voice_caption
+    assert basis.mode == "full" and basis.seconds is None
+    assert basis.voice_caption == dj.voice_caption
     assert len(talks) == 2
     for talk in talks:
         assert talk.checkpoint == engine.config.tts.turbo_checkpoint
@@ -122,8 +125,8 @@ async def test_prebake_beats_urgent_and_preference(tmp_path: Path, dj: DJPersona
         urgent=True,
         force_full=True,
     )
-    assert result.mode == "full" and len(runner.jobs) == 1
-    assert not engine.refs_dir.exists()
+    assert result.mode == "full" and len(runner.jobs) == 2
+    assert runner.jobs[-1].ref_wav.is_file()
     engine.arbiter.state.mode = RadioMode.PREBAKING
     assert engine.select_mode(duration_sec=20, remaining_sec=0, urgent=True) == "full"
 
@@ -141,6 +144,7 @@ async def test_same_script_both_models_and_read_only_reference(
 ) -> None:
     runner = FakeRunner(tmp_path)
     engine = runner.engine
+    engine.config.tts.use_ref_for_full = False
     engine.refs_dir.mkdir()
     dj.ref_wav_path = engine.refs_dir / "own.wav"
     write_wav(dj.ref_wav_path, 5)
@@ -148,7 +152,7 @@ async def test_same_script_both_models_and_read_only_reference(
     full = await engine.synthesize(TEXT, dj, tmp_path / "full.wav", remaining_sec=90)
     turbo = await engine.synthesize(TEXT, dj, tmp_path / "turbo.wav", remaining_sec=5)
     assert [job.text for job in runner.jobs] == [TEXT, TEXT]
-    assert runner.jobs[1].ref_wav == dj.ref_wav_path
+    assert runner.jobs[0].ref_wav == runner.jobs[1].ref_wav == dj.ref_wav_path
     assert dj.ref_wav_path.read_bytes() == original
     assert (full.elapsed_sec, full.rtf) == (4, 0.4)
     assert (turbo.elapsed_sec, turbo.rtf) == (1, 0.1)
@@ -212,6 +216,7 @@ async def test_invalid_wav_never_replaces_valid_file(tmp_path: Path, dj: DJPerso
             stream.truncate(44)
 
     engine = TtsEngine(AppConfig(), GpuArbiter(RadioState()), runner=truncated)
+    engine.config.tts.use_ref_for_full = False
     target = tmp_path / "existing.wav"
     write_wav(target, 1)
     original = target.read_bytes()
@@ -286,9 +291,21 @@ async def test_irodori_argv_and_float_wav(
     text = "--output-wav=extra.wav & " + TEXT
     result = await engine.synthesize(text, dj, tmp_path / "talk.wav", urgent=True)
     assert result.duration_sec == 1
-    full, turbo = calls
+    result = await engine.synthesize(text, dj, tmp_path / "full.wav")
+    assert result.mode == "full"
+    engine.config.tts.use_ref_for_full = False
+    assert (await engine.synthesize(text, dj, tmp_path / "legacy.wav")).mode == "full"
+    full, turbo, talk, legacy = calls
+    assert f"--ref-wav={tmp_path / 'refs/ref_dj_1.wav'}" in talk
+    assert "--cfg-scale-speaker=3" in talk
+    assert not any(a.startswith(("--voice-caption", "--num-steps", "--num-candidates"))
+                   for a in talk)
+    assert not any(a.startswith("--cfg-scale-speaker") for a in turbo)
+    assert f"--voice-caption={dj.voice_caption}" in legacy
+    assert not any(a.startswith(("--ref-wav", "--cfg-scale-speaker")) for a in legacy)
     assert full[:3] == [str(python), "-E", str(script)]
-    assert "--seconds=10" in full and f"--voice-caption={dj.voice_caption}" in full
+    assert not any(a.startswith(("--style-caption", "--seconds", "--ref-wav")) for a in full)
+    assert "--num-candidates=6" in full and f"--voice-caption={dj.voice_caption}" in full
     assert "--num-steps=4" in turbo and f"--text={text}" in turbo
     assert f"--ref-wav={tmp_path / 'refs/ref_dj_1.wav'}" in turbo
     assert not any(a.startswith("--voice-caption") for a in turbo)
@@ -323,3 +340,83 @@ async def test_explicit_irodori_file_takes_precedence_over_hub(tmp_path, monkeyp
     with pytest.raises(ValueError, match="model file"):
         await tts_engine._run_irodori(replace(job, checkpoint_path=tmp_path / "absent"))
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("floating", [False, True])
+async def test_reference_selects_clear_band_and_caches(tmp_path, dj, floating):
+    expected = []
+
+    async def candidates(job):
+        assert job.mode == "full" and job.num_candidates == 3
+        assert job.text.startswith("[warm, friendly]")
+        assert job.style_caption is job.seconds is None
+        assert not expected
+        code, width, fmt = (3, 4, "f") if floating else (1, 2, "h")
+        header = struct.pack("<HHIIHH", code, 1, 48000, 48000 * width, width, width * 8)
+        for i, freq in enumerate((500, 11000, 20000), 1):
+            samples = [math.sin(math.tau * freq * t / 48000) for t in range(4800)]
+            if not floating:
+                samples = [int(10000 * x) for x in samples]
+            data = struct.pack(f"<4800{fmt}", *samples)
+            body = b"WAVEfmt " + struct.pack("<I", 16) + header
+            body += b"data" + struct.pack("<I", len(data)) + data
+            wav = b"RIFF" + struct.pack("<I", len(body)) + body
+            job.output_path.with_stem(f"speech_{i:03d}").write_bytes(wav)
+            if freq == 11000:
+                expected.append(wav)
+
+    config = AppConfig()
+    config.tts.ref_num_candidates = 3
+    engine = TtsEngine(config, GpuArbiter(RadioState()), refs_dir=tmp_path, runner=candidates)
+    ref = await engine.ensure_reference(dj)
+    assert await engine.ensure_reference(dj) == ref == tmp_path / "ref_dj_1.wav"
+    assert ref.read_bytes() == expected[0]
+    assert list(tmp_path.iterdir()) == [ref]
+
+
+def test_reference_prefers_clean_full_band_speech(tmp_path):
+    rate = 48000
+    target = tmp_path / "speech.wav"
+
+    def candidate(index, high_hz=10000, floor_db=-80, hiss=0.0):
+        path = target.with_stem(f"speech_{index:03d}")
+        floor = math.sqrt(2) * 10 ** (floor_db / 20)
+        samples = []
+        # Four 150 ms bursts with 100 ms pauses. Set the pause tone by RMS.
+        for i in range(rate // 4):
+            phase = math.tau * i / rate
+            if i < 7200:
+                x = 0.4 * math.sin(1000 * phase) + 0.04 * math.sin(high_hz * phase)
+                x += hiss * math.sin(18000 * phase)
+            else:
+                x = floor * math.sin(12000 * phase)
+            samples.append(round(32767 * x))
+        with wave.open(str(path), "wb") as file:
+            file.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            file.writeframes(struct.pack(f"<{len(samples)}h", *samples) * 4)
+        return path
+
+    limited = candidate(1, high_hz=5000)
+    noisy = candidate(2, floor_db=-55)
+    hissing = candidate(3, hiss=0.03)
+    clean = candidate(4)
+    assert tts_engine._reference_quality(clean)[0] == 1
+    for path in (limited, noisy, hissing):
+        assert tts_engine._reference_quality(path)[0] == 0
+    assert tts_engine._select_output(target, 4) == (clean, 1.0)
+
+
+def test_legacy_job_with_reference_defaults_to_turbo(tmp_path):
+    job = TtsJob(TEXT, "calm", "org/model", tmp_path / "out.wav", ref_wav=tmp_path / "ref.wav")
+    assert job.mode == "turbo" and job.style_caption == "calm"
+
+
+async def test_invalid_numbered_candidates_never_enter_cache(tmp_path, dj):
+    async def broken(job):
+        job.output_path.with_stem("speech_002").write_bytes(b"invalid")
+        write_wav(job.output_path)
+
+    engine = TtsEngine(AppConfig(), GpuArbiter(RadioState()), refs_dir=tmp_path, runner=broken)
+    with pytest.raises(ValueError, match="invalid speech WAV"):
+        await engine.ensure_reference(dj)
+    assert not list(tmp_path.iterdir())

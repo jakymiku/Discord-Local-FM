@@ -2,13 +2,16 @@
 
 import asyncio
 import json
+import os
+import re
+from pathlib import Path
 from unittest.mock import Mock
 
 import httpx
 import pytest
 
 from discord_local_fm.config import LlmConfig
-from discord_local_fm.core import llm_session
+from discord_local_fm.core import gpu_arbiter, llm_session
 from discord_local_fm.core.gpu_arbiter import GameModeError, GpuArbiter
 from discord_local_fm.core.llm_session import LLMSession
 from discord_local_fm.core.models import GpuSlot, RadioState
@@ -76,6 +79,7 @@ class Server:
 @pytest.fixture
 def server(monkeypatch, tmp_path):
     fixture = Server(tmp_path)
+    monkeypatch.delenv("DLFM_POLYSTRATA_DIR", raising=False)
     monkeypatch.delenv("DLFM_LLM_EXTERNAL_CPU", raising=False)
     monkeypatch.delenv("DLFM_POLYSTRATA_BRIDGE", raising=False)
     monkeypatch.setenv("DLFM_LLM_SERVER_BIN", str(fixture.exe))
@@ -304,3 +308,133 @@ async def test_llama_engine_in_explicit_bundle_is_used_directly(server, monkeypa
     with pytest.raises(ValueError):
         server.session().validate()
     assert len(server.children) == 1
+
+
+@pytest.fixture
+def native(server, monkeypatch, tmp_path):
+    root = tmp_path / "native engine"
+    server.config.backend = "polystrata"
+    monkeypatch.delenv("DLFM_LLM_SERVER_BIN")
+    monkeypatch.setenv("DLFM_POLYSTRATA_DIR", str(root))
+    server.root = root
+    server.engine = root / ("engine/strata-poly.exe" if os.name == "nt" else "engine/strata-poly")
+    server.python = root / ("venv/Scripts/python.exe" if os.name == "nt" else "venv/bin/python")
+    server.script = root / "terminal/serve/server.py"
+    for path in (server.engine, server.python, server.script):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"mock")
+        path.chmod(0o755)
+    server.pack = root / "packs/FM_9"
+    (server.pack / "tokenizer").mkdir(parents=True)
+    (server.pack / "expert-profile.txt").write_bytes(b"profile")
+    lib = "Lib" if os.name == "nt" else "lib/python3.12"
+    package = root / "venv" / lib / "site-packages/nvidia/cuda"
+    server.libs = [package / sub for sub in ("bin", "bin/x86_64", "lib")]
+    for path in reversed(server.libs):
+        path.mkdir(parents=True, exist_ok=True)
+
+    async def spawn(*args, **kwargs):
+        server.runtime = Path(args[args.index("--config") + 1])
+        server.data = json.loads(server.runtime.read_text(encoding="utf8"))
+        server.alias = server.data["model_name"]
+        server.args = args
+        server.options = kwargs
+        server.children.append(Child())
+        return server.children[-1]
+
+    original = server.respond
+
+    def respond(request):
+        if request.url.path == "/health":
+            server.paths.append("/health")
+            return httpx.Response(200, json={"loaded": len(server.paths) > 1})
+        return original(request)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    server.respond = respond
+    return server
+
+
+@pytest.mark.parametrize("reserve,threads", [(768, 8), (255, 0)])
+async def test_native_runtime(native, reserve, threads):
+    native.config.polystrata_vram_reserve_mib = reserve
+    native.config.polystrata_threads = threads
+    assert await native.session().run(generate) == "blues, instrumental"
+    assert native.paths == ["/health", "/health", "/v1/models", "/v1/chat/completions"]
+    assert native.args == (
+        str(native.python),
+        str(native.script),
+        "--engine",
+        "strata",
+        "--config",
+        str(native.runtime),
+        "--port",
+        "8080",
+    )
+    assert native.options["cwd"] == native.root / "terminal"
+    assert native.options["env"]["HF_HUB_OFFLINE"] == "1"
+    assert re.fullmatch("dlfm-[0-9a-f]{32}", native.alias)
+    assert native.data == {
+        "exe": str(native.engine),
+        "args": [
+            "--model",
+            str(native.model),
+            "--max-context",
+            "8192",
+            "--expert-profile",
+            str(native.pack / "expert-profile.txt"),
+            "--kv",
+            "fp16",
+        ]
+        + (["--vram-reserve-mib", "768", "--threads", "8"] if threads else []),
+        "lib_dirs": list(map(str, [native.engine.parent, *native.libs])),
+        "cwd": str(native.root / "terminal"),
+        "tokenizer": str(native.pack / "tokenizer"),
+        "model_name": native.alias,
+        "display_name": native.model.stem,
+        "host": "127.0.0.1",
+        "port": 8080,
+        "parallel": 1,
+    }
+    assert native.runtime.name == "runtime.json" and not native.runtime.parent.exists()
+    assert native.children[0].reaped
+    assert native.arbiter.state.active_gpu_slot == GpuSlot.IDLE
+
+
+async def test_native_gamemode(native, monkeypatch):
+    stopped = Mock(return_value=True)
+    job = Mock(return_value=stopped)
+    monkeypatch.setattr(gpu_arbiter, "_windows_job", job)
+    if os.name == "nt":
+        monkeypatch.setattr(Child, "pid", 12345, raising=False)
+    started = asyncio.Event()
+
+    async def block(client):
+        started.set()
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(native.session().run(block))
+    await asyncio.wait_for(started.wait(), 2)
+    native.arbiter.set_gamemode(True)
+    await native.arbiter.wait_idle()
+    with pytest.raises(GameModeError):
+        await task
+    if os.name == "nt":
+        job.assert_called_once_with(12345)
+        stopped.assert_called_once_with()
+    assert native.children[0].reaped and not native.runtime.parent.exists()
+    assert native.arbiter.state.active_gpu_slot == GpuSlot.IDLE
+
+
+@pytest.mark.parametrize("case", ["expert-profile.txt", "tokenizer", "external", "relative"])
+async def test_native_invalid_before_launch(native, monkeypatch, case):
+    if case == "external":
+        native.config.model_path = None
+        monkeypatch.setenv("DLFM_LLM_EXTERNAL_CPU", "1")
+    elif case == "relative":
+        monkeypatch.setenv("DLFM_POLYSTRATA_DIR", "relative")
+    else:
+        (native.pack / case).rename(native.pack / "missing")
+    with pytest.raises(ValueError):
+        await native.session().run(generate)
+    assert not native.children and not native.paths and not native.port_check.called

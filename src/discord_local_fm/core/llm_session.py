@@ -8,8 +8,11 @@ import os
 import re
 import secrets
 import socket
+import stat
 from collections.abc import Awaitable, Callable
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 
@@ -18,7 +21,7 @@ from discord_local_fm.core.gpu_arbiter import GameModeError, GpuArbiter, managed
 from discord_local_fm.core.intel_fetcher import bounded_request, local_endpoint
 from discord_local_fm.core.llm_client import LLMClient
 from discord_local_fm.core.models import GpuSlot
-from discord_local_fm.engines import resolve_engines
+from discord_local_fm.engines import PolyStrata, checked_stat, resolve_engines
 
 type Operation[T] = Callable[[LLMClient], Awaitable[T]]
 
@@ -96,12 +99,85 @@ async def _verify_model(client: httpx.AsyncClient, base: str, alias: str) -> Non
     raise RuntimeError("LLM server does not advertise the expected loaded model")
 
 
+def _pack(native: PolyStrata, model: Path) -> Path:
+    stem = re.sub(r"[^A-Za-z0-9_-]", "_", model.stem).strip("_") or "model"
+    pack = native.root / "packs" / f"{stem}_{model.stat().st_size}"
+    try:
+        profile = checked_stat(pack / "expert-profile.txt")
+        tokenizer = checked_stat(pack / "tokenizer")
+    except (OSError, ValueError):
+        raise ValueError("Missing or invalid PolyStrata pack") from None
+    if not stat.S_ISREG(profile.st_mode) or not stat.S_ISDIR(tokenizer.st_mode):
+        raise ValueError("Invalid PolyStrata pack")
+    return pack
+
+
+def _lib_dirs(native: PolyStrata) -> list[str]:
+    venv = native.root / "venv"
+    pattern = "Lib/site-packages/nvidia" if os.name == "nt" else "lib/*/site-packages/nvidia"
+    dirs = set()
+    for nvidia in venv.glob(pattern):
+        checked_stat(nvidia)
+        for package in nvidia.iterdir():
+            if not stat.S_ISDIR(checked_stat(package).st_mode):
+                continue
+            for sub in ("bin", "bin/x86_64", "lib"):
+                candidate = package / sub
+                try:
+                    if stat.S_ISDIR(checked_stat(candidate).st_mode):
+                        dirs.add(candidate)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+    return [str(native.engine.parent), *map(str, sorted(dirs))]
+
+
+def _native_command(
+    native: PolyStrata, config: LlmConfig, url: httpx.URL, runtime: Path, model: Path, pack: Path
+) -> list[str]:
+    args = [
+        "--model",
+        str(model),
+        "--max-context",
+        "8192",
+        "--expert-profile",
+        str(pack / "expert-profile.txt"),
+        "--kv",
+        "fp16",
+    ]
+    if config.polystrata_vram_reserve_mib >= 256:
+        args.extend(["--vram-reserve-mib", str(config.polystrata_vram_reserve_mib)])
+    if config.polystrata_threads > 0:
+        args.extend(["--threads", str(config.polystrata_threads)])
+    data = {
+        "exe": str(native.engine),
+        "args": args,
+        "cwd": str(native.root / "terminal"),
+        "tokenizer": str(pack / "tokenizer"),
+        "model_name": config.model,
+        "display_name": model.stem,
+        "lib_dirs": _lib_dirs(native),
+        "port": url.port,
+        "host": url.host,
+        "parallel": 1,
+    }
+    runtime.write_text(json.dumps(data), encoding="utf-8")
+    return [
+        str(native.python),
+        str(native.server),
+        "--engine",
+        "strata",
+        "--config",
+        str(runtime),
+        "--port",
+        str(url.port),
+    ]
+
+
 class LLMSession:
     """Run an entire script pass before releasing the GPU to music or speech.
 
-    Stock PolyStrata uses a separate API launcher and engine. Only a verified
-    foreground bridge with llama-server flags, endpoints and shutdown semantics
-    may opt in. No setup scripts, service reuse or stopping other applications.
+    Use a native PolyStrata installation or a verified foreground server.
+    No setup scripts, service reuse or stopping other applications.
     """
 
     def __init__(
@@ -123,20 +199,28 @@ class LLMSession:
 
     def validate(self) -> Path | None:
         """Check configuration without launching or connecting. None means external CPU."""
+        return self._validate()[0]
+
+    def _validate(self) -> tuple[Path | None, Path | None, Path | None]:
+        """Return selected server or installation, plus native model and pack."""
+        engines = resolve_engines(AppConfig(llm=self.config))
         binary = os.getenv("DLFM_LLM_SERVER_BIN", "")
         bridge = os.getenv("DLFM_POLYSTRATA_BRIDGE") == "1"
         if os.getenv("DLFM_LLM_EXTERNAL_CPU") == "1":
-            if binary or bridge or self.config.model_path is not None:
+            if engines.native or binary or bridge or self.config.model_path is not None:
                 raise ValueError("External CPU mode cannot also configure a managed LLM")
             if not self.config.model.strip():
                 raise ValueError("An external CPU service requires llm.model")
-            return None
+            return None, None, None
         url = httpx.URL(self._base)
         if url.scheme != "http" or not url.port or url.port < 1024:
             raise ValueError("Managed LLM requires loopback HTTP with an explicit port >= 1024")
         if self.config.model_path is None:
             raise ValueError("Managed LLM requires DLFM_LLM_SERVER_BIN and llm.model_path")
-        path = Path(resolve_engines(AppConfig(llm=self.config)).require("llm"))
+        path = Path(engines.require("llm"))
+        if engines.native:
+            model = check_llm_model(self.config.model_path)
+            return path, model, _pack(PolyStrata(path), model)
         name = path.stem.lower()
         if name in {"strata-poly", "polystrata"}:
             raise ValueError("The stock PolyStrata launcher is not a foreground HTTP server")
@@ -147,9 +231,9 @@ class LLMSession:
             raise ValueError("DLFM_POLYSTRATA_BRIDGE conflicts with llama_server")
         # Recheck the configured GGUF every time. Never search or download a replacement.
         check_llm_model(self.config.model_path)
-        return path
+        return path, None, None
 
-    async def _ready(self, proc: asyncio.subprocess.Process, alias: str) -> None:
+    async def _ready(self, proc: asyncio.subprocess.Process, alias: str, *, native: bool) -> None:
         async with (
             asyncio.timeout(self._startup_timeout),
             httpx.AsyncClient(transport=self._transport, trust_env=False) as http,
@@ -157,7 +241,11 @@ class LLMSession:
             while proc.returncode is None:
                 try:
                     health = await _get(http, self._base.removesuffix("/v1") + "/health")
-                    if health.get("status") != "ok":
+                    if native and health.get("loaded") is False:
+                        await asyncio.sleep(0.25)
+                        continue
+                    ready = health.get("loaded") is True if native else health.get("status") == "ok"
+                    if not ready:
                         raise RuntimeError("Unexpected LLM health response")
                     await _verify_model(http, self._base, alias)
                     if proc.returncode is None:
@@ -182,7 +270,7 @@ class LLMSession:
             raise RuntimeError("An exclusive LLM slot is required")
         self._running = True
         try:
-            path = self.validate()
+            path, model, pack = self._validate()
             if path is None:
                 # User attests CPU-only. We cannot verify GPU residency or unload this service.
                 async with httpx.AsyncClient(transport=self._transport, trust_env=False) as http:
@@ -196,23 +284,32 @@ class LLMSession:
             alias = "dlfm-" + secrets.token_hex(16)
             config = self.config.model_copy(update={"model": alias})
             client = LLMClient(config, transport=self._transport)
-            args = [
-                str(path),
-                "--host",
-                url.host,
-                "--port",
-                str(url.port),
-                "--alias",
-                alias,
-                *client.server_args,
-            ]
-            if config.backend == "llama_server":
-                args.extend(["--offline", "--no-webui", "--parallel", "1", "--ctx-size", "8192"])
-            async with managed_process(args, env=_child_env(), cwd=path.parent) as proc:
-                await self._ready(proc, alias)
-                result = await operation(client)
-                if proc.returncode is not None:
-                    raise RuntimeError(f"LLM server died during generation ({proc.returncode})")
-                return result
+            with ExitStack() as stack:
+                if model is not None and pack is not None:
+                    runtime = Path(stack.enter_context(TemporaryDirectory())) / "runtime.json"
+                    args = _native_command(PolyStrata(path), config, url, runtime, model, pack)
+                    cwd = path / "terminal"
+                else:
+                    cwd = path.parent
+                    args = [
+                        str(path),
+                        "--host",
+                        url.host,
+                        "--port",
+                        str(url.port),
+                        "--alias",
+                        alias,
+                        *client.server_args,
+                    ]
+                    if config.backend == "llama_server":
+                        args.extend(
+                            ["--offline", "--no-webui", "--parallel", "1", "--ctx-size", "8192"]
+                        )
+                async with managed_process(args, env=_child_env(), cwd=cwd) as proc:
+                    await self._ready(proc, alias, native=pack is not None)
+                    result = await operation(client)
+                    if proc.returncode is not None:
+                        raise RuntimeError(f"LLM server died during generation ({proc.returncode})")
+                    return result
         finally:
             self._running = False

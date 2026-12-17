@@ -20,6 +20,13 @@ auth_token = ""                 # HTTPは必須。通常はDLFM_MCP_AUTH_TOKEN�
 
 [gpu]
 acemusic_bin = "acemusic"
+# ACE Music V1 Flash ネイティブ版では上の acemusic_bin を次の例に置き換える。
+# acemusic_bin = "C:/AI/ace/am-server.exe"
+# acemusic_backend = "auto"  # am-server を自動判定。別名なら "am_server"
+# acemusic_models_dir = "C:/AI/ace/models"  # lm・dit・decoder の GGUF があるフォルダ
+# acemusic_device = "CUDA0"
+# acemusic_extra_lib_dirs = ["C:/AI/ace/cuda13/bin"]
+# acemusic_mp3_bitrate = 128
 # acemusic_models_dir = "models/ace"  # ACE Musicの既存モデルルートでも可
 acemusic_low_vram = true        # ACEMUSIC_LOW_VRAM=1
 acemusic_staged = true          # --staged (~4.2 GiB)
@@ -30,12 +37,18 @@ backend = "polystrata"          # "polystrata" | "llama_server"
 base_url = "http://127.0.0.1:8080/v1"
 model = "Qwen4-35B-A3B-Enpitsu-JA-v2.1"
 ram_experts_mib = 6144
+# polystrata_dir = "C:/AI/Prompt_Creater/bin/polystrata"
+# polystrata_vram_reserve_mib = 768
+# polystrata_threads = 8
 # model_path = "models/llm/model.gguf"  # 同梱/個別起動のエンジンに渡すローカルモデル
 
 [tts]
 full_checkpoint = "Aratako/Irodori-TTS-v5-Small"
 turbo_checkpoint = "Aratako/Irodori-TTS-v5-Small-MF"
 prefer_full = true
+use_ref_for_full = true
+ref_num_candidates = 6          # DJの参照音声を生成する候補数（1〜8）
+full_cfg_scale_speaker = 3.0
 # full_checkpoint_path = "models/tts/full.safetensors"
 # turbo_checkpoint_path = "models/tts/turbo.safetensors"
 

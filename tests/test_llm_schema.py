@@ -47,6 +47,7 @@ async def test_batch_in_one_request(n, m):
     assert schema["strict"] and schema["schema"]["additionalProperties"] is False
     assert schema["schema"]["properties"]["announcements"]["maxItems"] == m
     prompt = body["messages"][0]["content"]
+    assert "style_caption" in prompt and "放送エフェクト" in prompt
     assert DJ.persona_prompt in prompt and "[pause]" in prompt
 
 

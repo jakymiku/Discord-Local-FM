@@ -31,6 +31,10 @@ class McpConfig(BaseModel):
 
 class GpuConfig(BaseModel):
     acemusic_bin: str = "acemusic"
+    acemusic_backend: Literal["auto", "acemusic_cli", "am_server"] = "auto"
+    acemusic_device: str | None = None
+    acemusic_extra_lib_dirs: list[Path] = Field(default_factory=list)
+    acemusic_mp3_bitrate: int = Field(default=128, ge=64, le=320)
     acemusic_models_dir: Path | None = None
     acemusic_low_vram: bool = True
     acemusic_staged: bool = True
@@ -42,6 +46,9 @@ class LlmConfig(BaseModel):
     base_url: str = "http://127.0.0.1:8080/v1"
     model: str = "Qwen4-35B-A3B-Enpitsu-JA-v2.1"
     model_path: Path | None = None
+    polystrata_dir: Path | None = None
+    polystrata_vram_reserve_mib: int = Field(default=768, ge=0)
+    polystrata_threads: int = Field(default=8, ge=0)
     ram_experts_mib: int = Field(default=6144, ge=1024)
 
 
@@ -51,6 +58,9 @@ class TtsConfig(BaseModel):
     full_checkpoint_path: Path | None = None
     turbo_checkpoint_path: Path | None = None
     prefer_full: bool = True
+    use_ref_for_full: bool = True
+    ref_num_candidates: int = Field(default=6, ge=1, le=8)
+    full_cfg_scale_speaker: float | None = Field(default=3.0, ge=0.0, le=15.0)
 
 
 class PrebakeConfig(BaseModel):
@@ -117,7 +127,7 @@ def load_app_config(path: Path) -> AppConfig:
             batch["profile"] = "custom"
     config = AppConfig.model_validate(raw)
     # The same config works regardless of the process working directory.
-    for section, field in MODEL_REFERENCE_FIELDS:
+    for section, field in (*MODEL_REFERENCE_FIELDS, ("llm", "polystrata_dir")):
         owner = getattr(config, section)
         selected = getattr(owner, field)
         if selected is not None:
@@ -127,6 +137,10 @@ def load_app_config(path: Path) -> AppConfig:
                 field,
                 selected if selected.is_absolute() else path.absolute().parent / selected,
             )
+    config.gpu.acemusic_extra_lib_dirs = [
+        path.absolute().parent / directory.expanduser()
+        for directory in config.gpu.acemusic_extra_lib_dirs
+    ]
     return config
 
 

@@ -22,27 +22,58 @@ from discord_local_fm.engines import resolve_engines
 
 TtsMode = Literal["full", "turbo"]
 _REFERENCE_TEXT = (
-    "こんにちは。今日もラジオを聴いてくださってありがとうございます。"
-    "これからのひととき、素敵な音楽と一緒に、ゆっくりお過ごしください。"
+    "[warm, friendly]こんばんは。今日も聞いてくれてありがとうございます。"
+    "これからのひととき、素敵な音楽と一緒にお過ごしください。"
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class TtsJob:
-    """The runner writes a single WAV to output_path and releases its model before returning."""
+    """The runner writes one WAV or numbered candidates and releases its model."""
 
     text: str
-    style_caption: str
+    style_caption: str | None = None
     checkpoint: str
     output_path: Path
     voice_caption: str | None = None
     ref_wav: Path | None = None
     seconds: int | None = None
     checkpoint_path: Path | None = None
+    mode: TtsMode = "full"
+    num_candidates: int = 1
+    cfg_scale_speaker: float | None = None
 
-    @property
-    def mode(self) -> TtsMode:
-        return "turbo" if self.ref_wav else "full"
+    def __init__(
+        self,
+        text: str,
+        style_caption: str | None = None,
+        checkpoint: str | None = None,
+        output_path: Path | None = None,
+        voice_caption: str | None = None,
+        ref_wav: Path | None = None,
+        seconds: int | None = None,
+        checkpoint_path: Path | None = None,
+        *,
+        mode: TtsMode | None = None,
+        num_candidates: int = 1,
+        cfg_scale_speaker: float | None = None,
+    ) -> None:
+        # Keep the original positional arguments and implicit turbo for legacy runners.
+        if checkpoint is None or output_path is None:
+            raise TypeError("checkpoint and output_path are required")
+        if mode is None:
+            mode = "turbo" if ref_wav is not None else "full"
+        object.__setattr__(self, "text", text)
+        object.__setattr__(self, "style_caption", style_caption)
+        object.__setattr__(self, "checkpoint", checkpoint)
+        object.__setattr__(self, "output_path", output_path)
+        object.__setattr__(self, "voice_caption", voice_caption)
+        object.__setattr__(self, "ref_wav", ref_wav)
+        object.__setattr__(self, "seconds", seconds)
+        object.__setattr__(self, "checkpoint_path", checkpoint_path)
+        object.__setattr__(self, "mode", mode)
+        object.__setattr__(self, "num_candidates", num_candidates)
+        object.__setattr__(self, "cfg_scale_speaker", cfg_scale_speaker)
 
 
 @dataclass(frozen=True)
@@ -78,13 +109,20 @@ async def _run_irodori(job: TtsJob) -> None:
         str(script),
         model_arg,
         f"--text={job.text}",
-        f"--style-caption={job.style_caption}",
         f"--output-wav={job.output_path.absolute()}",
     ]
+    if job.style_caption:
+        args.append(f"--style-caption={job.style_caption}")
     if job.ref_wav:
-        args.extend([f"--ref-wav={job.ref_wav.absolute()}", "--num-steps=4"])
+        args.append(f"--ref-wav={job.ref_wav.absolute()}")
+        if job.mode == "turbo":
+            args.append("--num-steps=4")
+        elif job.cfg_scale_speaker is not None:
+            args.append(f"--cfg-scale-speaker={job.cfg_scale_speaker:g}")
     else:
         args.append(f"--voice-caption={job.voice_caption}")
+    if job.num_candidates > 1:
+        args.append(f"--num-candidates={job.num_candidates}")
     if job.seconds:
         args.append(f"--seconds={job.seconds}")
     env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
@@ -96,7 +134,17 @@ async def _run_irodori(job: TtsJob) -> None:
         ) from exc
 
 
-def _wav_duration(path: Path) -> float:
+@dataclass(frozen=True)
+class _WavInfo:
+    offset: int
+    frames: int
+    rate: int
+    block: int
+    width: int
+    floating: bool
+
+
+def _wav_info(path: Path) -> _WavInfo:
     """Bounded RIFF header check. torchaudio can write float WAVs unsupported by wave."""
     if path.is_symlink() or not path.is_file() or not 44 <= path.stat().st_size <= 128 << 20:
         raise ValueError("Missing or invalid speech WAV")
@@ -129,10 +177,116 @@ def _wav_duration(path: Path) -> float:
                     and length % block == 0
                     and length <= speed * 60
                 ):
-                    return length / speed
+                    return _WavInfo(start, length // block, rate, block, bits // 8, code == 3)
                 break
             stream.seek(start + length + (length % 2))
     raise ValueError("Expected a nonempty PCM or float speech WAV of up to 60 seconds")
+
+
+def _wav_duration(path: Path) -> float:
+    info = _wav_info(path)
+    return info.frames / info.rate
+
+
+def _reference_quality(path: Path) -> tuple[int, float]:
+    """Rank studio passes first, then balance speech bandwidth, SNR and hiss."""
+    info = _wav_info(path)
+    n = min(256, info.frames)
+    count = min(96, (info.frames + n - 1) // n)
+    width = info.width
+    channels = info.block // width
+    scale = float(1 << (8 * width - 1))
+    frames = []
+    with path.open("rb") as stream:
+        for i in range(count):
+            start = i * (info.frames - n) // max(1, count - 1)
+            stream.seek(info.offset + start * info.block)
+            raw = stream.read(n * info.block)
+            if info.floating:
+                fmt = "f" if width == 4 else "d"
+                samples = struct.unpack(f"<{n * channels}{fmt}", raw)
+            elif width == 1:
+                samples = [(x - 128) / 128.0 for x in raw]
+            else:
+                samples = [
+                    int.from_bytes(raw[j : j + width], "little", signed=True) / scale
+                    for j in range(0, len(raw), width)
+                ]
+            if channels == 2:
+                samples = [
+                    (a + b) / 2 for a, b in zip(samples[::2], samples[1::2], strict=True)
+                ]
+            rms = max(math.sqrt(sum(x * x for x in samples) / n), 1e-9)
+            if not math.isfinite(rms):
+                return 0, 0.0
+            frames.append((rms, samples))
+
+    levels = sorted(rms for rms, _ in frames)
+    p10_rms = levels[round(0.1 * (count - 1))]
+    p90_rms = levels[round(0.9 * (count - 1))]
+    floor_db = 20.0 * math.log10(p10_rms)
+    snr_db = 20.0 * math.log10(p90_rms / p10_rms)
+    threshold = p90_rms * 10.0 ** (-15.0 / 20.0)
+    active = [frame for frame in frames if frame[0] >= threshold] or frames
+
+    window = [0.5 - 0.5 * math.cos(math.tau * i / n) for i in range(n)]
+    bins = [
+        (2 * math.cos(math.tau * k / n), k * info.rate < 16000 * n)
+        for k in range(1, (n + 1) // 2)
+        if 8000 * n <= k * info.rate < 24000 * n
+    ]
+    total = clarity = hiss = 0.0
+    for _, samples in active:
+        speech = [x * w for x, w in zip(samples, window, strict=True)]
+        total += sum(x * x for x in speech)
+        # Goertzel power per positive-frequency bin, normalized below via Parseval.
+        for coeff, in_clarity_band in bins:
+            a = b = 0.0
+            for x in speech:
+                a, b = x + coeff * a - b, a
+            power = a * a + b * b - coeff * a * b
+            if in_clarity_band:
+                clarity += power
+            else:
+                hiss += power
+
+    if not total or not math.isfinite(n * total + clarity + hiss):
+        return 0, 0.0
+    sp_8_16 = 2 * clarity / (n * total)
+    sp_16_24 = 2 * hiss / (n * total)
+    studio_ok = int(
+        info.rate >= 32000
+        and sp_8_16 >= 0.002
+        and sp_16_24 <= 0.0005
+        and snr_db >= 58.0
+        and floor_db <= -72.0
+    )
+    clarity_term = min(sp_8_16, 0.015) / 0.015
+    snr_term = max(0.0, min((snr_db - 50.0) / 16.0, 1.0))
+    hiss_penalty = min(sp_16_24 / 0.0005, 5.0)
+    score = 0.45 * clarity_term + 0.55 * snr_term - 0.35 * hiss_penalty
+    return studio_ok, score
+
+
+def _select_output(temp: Path, count: int) -> tuple[Path, float]:
+    if count > 1:
+        valid = []
+        error = None
+        for i in range(1, count + 1):
+            path = temp.with_stem(f"{temp.stem}_{i:03d}")
+            if not path.exists() and not path.is_symlink():
+                continue
+            try:
+                duration = _wav_duration(path)
+            except ValueError as exc:
+                error = exc
+                continue
+            valid.append((path, duration))
+        if valid:
+            return max(valid, key=lambda candidate: _reference_quality(candidate[0]))
+        if error:
+            raise error
+    return temp, _wav_duration(temp)
 
 
 def _validate_text(value: str) -> None:
@@ -205,8 +359,8 @@ class TtsEngine:
             start = self._clock()
             await self._runner(replace(job, output_path=temp))
             elapsed = self._clock() - start
-            duration = _wav_duration(temp)
-            temp.replace(target)
+            selected, duration = _select_output(temp, job.num_candidates)
+            selected.replace(target)
         rtf = elapsed / duration
         self._history[job.mode].append(rtf)
         return TtsResult(target, job.mode, duration, elapsed, rtf)
@@ -226,16 +380,17 @@ class TtsEngine:
             _wav_duration(path)
         else:
             _validate_text(dj.voice_caption)
-            _validate_text(dj.default_style_caption)
             await self._render(
                 TtsJob(
                     text=_REFERENCE_TEXT,
-                    style_caption=dj.default_style_caption,
+                    mode="full",
+                    style_caption=None,
                     checkpoint=self.config.tts.full_checkpoint,
                     checkpoint_path=self.config.tts.full_checkpoint_path,
                     output_path=path,
                     voice_caption=dj.voice_caption,
-                    seconds=10,
+                    seconds=None,
+                    num_candidates=self.config.tts.ref_num_candidates,
                 )
             )
         return path
@@ -288,15 +443,16 @@ class TtsEngine:
                 urgent=urgent,
                 force_full=force_full,
             )
-            if mode == "turbo":
+            tts = self.config.tts
+            ref = None
+            if mode == "turbo" or dj.ref_wav_path is not None or tts.use_ref_for_full:
                 ref = await self._reference_in_slot(dj)
-                checkpoint = self.config.tts.turbo_checkpoint
-                checkpoint_path = self.config.tts.turbo_checkpoint_path
             else:
                 _validate_text(dj.voice_caption)
-                ref = None
-                checkpoint = self.config.tts.full_checkpoint
-                checkpoint_path = self.config.tts.full_checkpoint_path
+            if mode == "turbo":
+                checkpoint, checkpoint_path = tts.turbo_checkpoint, tts.turbo_checkpoint_path
+            else:
+                checkpoint, checkpoint_path = tts.full_checkpoint, tts.full_checkpoint_path
             result = await self._render(
                 TtsJob(
                     text=text,
@@ -304,7 +460,11 @@ class TtsEngine:
                     checkpoint=checkpoint,
                     checkpoint_path=checkpoint_path,
                     output_path=output_path,
-                    voice_caption=dj.voice_caption if mode == "full" else None,
+                    mode=mode,
+                    voice_caption=None if ref else dj.voice_caption,
+                    cfg_scale_speaker=(
+                        tts.full_cfg_scale_speaker if mode == "full" and ref else None
+                    ),
                     ref_wav=ref,
                 )
             )

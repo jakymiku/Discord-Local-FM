@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 import re
 import secrets
 import stat
@@ -209,7 +210,11 @@ def _publish(show: ShowManifest, root: Path) -> None:
             temp.write_bytes(raw)
             try:
                 # Same-volume, atomic no-clobber publication, including on NTFS.
-                (directory / f"{show.show_id}.json").hardlink_to(temp)
+                target = directory / f"{show.show_id}.json"
+                if os.name == "nt":
+                    temp.rename(target)
+                else:
+                    target.hardlink_to(temp)
                 return
             except FileExistsError:
                 show.show_id = f"{base}_{secrets.token_hex(4)}"

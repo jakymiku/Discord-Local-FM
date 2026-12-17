@@ -50,6 +50,43 @@ def _absolute_local(value: str) -> Path:
     return path
 
 
+def checked_stat(path: Path) -> os.stat_result:
+    """Reject redirects in every component before using a trusted local path."""
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()
+        if stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError
+    return info
+
+
+@dataclass(frozen=True)
+class PolyStrata:
+    root: Path = field(repr=False)
+
+    @property
+    def engine(self) -> Path:
+        return self.root / "engine" / ("strata-poly.exe" if os.name == "nt" else "strata-poly")
+
+    @property
+    def python(self) -> Path:
+        return self.root / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+    @property
+    def server(self) -> Path:
+        return self.root / "terminal/serve/server.py"
+
+    def check(self) -> None:
+        _check_file("llm", self.engine, bundled=True)
+        _check_file("llm", self.python, bundled=True)
+        info = checked_stat(self.server)
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            raise ValueError
+        if not os.access(self.server, os.R_OK):
+            raise ValueError
+
+
 def _check_file(name: str, path: Path, *, bundled: bool) -> None:
     script = name == "irodori_infer"
     if script:
@@ -65,12 +102,7 @@ def _check_file(name: str, path: Path, *, bundled: bool) -> None:
     # Refuse redirects in bundled tools, including Windows junctions. Keep
     # explicit POSIX venv python symlinks intact: resolving them drops the venv.
     if os.name == "nt" or bundled:
-        for part in (*reversed(path.parents), path):
-            info = part.lstat()
-            if stat.S_ISLNK(info.st_mode) or (
-                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            ):
-                raise ValueError
+        checked_stat(path)
     elif name != "irodori_python" and path.is_symlink():
         raise ValueError
     info = path.stat()
@@ -86,6 +118,7 @@ class Engines:
 
     _choices: dict[str, tuple[str, bool]] = field(repr=False)
     _polystrata: bool
+    native: bool = False
 
     def _probe(self, name: str) -> tuple[str, Path | None]:
         if name not in _TOOLS:
@@ -95,6 +128,9 @@ class Engines:
         raw, bundled = self._choices[name]
         try:
             path = _absolute_local(raw)
+            if name == "llm" and self.native:
+                PolyStrata(path).check()
+                return "ok", path
             if bundled:
                 path /= _TOOLS[name][1]
             if name == "llm" and self._polystrata and path.stem.lower() in _NOT_BRIDGES:
@@ -113,7 +149,8 @@ class Engines:
     def require(self, name: str) -> str:
         status, path = self._probe(name)
         if path is None:
-            raise ValueError(f"{name}: {status} (check {_TOOLS[name][0]})")
+            key = "DLFM_POLYSTRATA_DIR" if name == "llm" and self.native else _TOOLS[name][0]
+            raise ValueError(f"{name}: {status} (check {key})")
         return str(path)
 
     def activate(
@@ -126,6 +163,8 @@ class Engines:
         """Call only at explicit runtime startup, before creating any workers."""
         resolved = {key: self.require(key) for key in required}
         env = os.environ if environ is None else environ
+        if self.native and "llm" in resolved:
+            env["DLFM_POLYSTRATA_DIR"] = resolved.pop("llm")
         env.update({_TOOLS[key][0]: path for key, path in resolved.items()})
         if "acemusic" in resolved:
             config.gpu.acemusic_bin = resolved["acemusic"]
@@ -136,7 +175,7 @@ def resolve_engines(config: AppConfig, *, environ: Mapping[str, str] | None = No
 
     A present but broken override must not silently select a different binary.
     Without a bundle the existing TTS adapter can use the current interpreter.
-    PolyStrata requires an explicit, verified foreground bridge, not llama-server.
+    PolyStrata requires an explicit bridge or native installation.
     """
     env = os.environ if environ is None else environ
     polystrata = config.llm.backend == "polystrata"
@@ -153,4 +192,9 @@ def resolve_engines(config: AppConfig, *, environ: Mapping[str, str] | None = No
             # An interpreter launched through ../venv/bin/python may retain "..".
             # Normalize this one trusted default without dereferencing the venv.
             choices[name] = (os.path.normpath(sys.executable), False)
-    return Engines(choices, polystrata)
+    native = polystrata and "llm" not in choices and (
+        "DLFM_POLYSTRATA_DIR" in env or config.llm.polystrata_dir is not None
+    )
+    if native:
+        choices["llm"] = (env.get("DLFM_POLYSTRATA_DIR", str(config.llm.polystrata_dir)), False)
+    return Engines(choices, polystrata, native)

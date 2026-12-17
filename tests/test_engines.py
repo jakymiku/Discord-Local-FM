@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from discord_local_fm.config import AppConfig
+from discord_local_fm.config import AppConfig, load_app_config
 from discord_local_fm.engines import resolve_engines
 
 LAYOUT = {
@@ -197,3 +197,35 @@ def test_external_cpu_does_not_activate_an_installed_llm(cfg: AppConfig, bundle:
     engines.activate(cfg, required=installed, environ=env)
     assert "DLFM_LLM_SERVER_BIN" not in env
     assert "DLFM_ACEMUSIC_BIN" in env
+
+
+def test_native_polystrata_probe_and_activation(tmp_path):
+    toml = tmp_path / "app.toml"
+    toml.write_text('[llm]\npolystrata_dir = "native"', encoding="utf8")
+    cfg = load_app_config(toml)
+    root = tmp_path / "native"
+    assert cfg.llm.polystrata_dir == root
+    env = {}
+    engines = resolve_engines(cfg, environ=env)
+    assert engines.report()["llm"] == "missing"
+    _standin(root / ("engine/strata-poly.exe" if os.name == "nt" else "engine/strata-poly"))
+    _standin(root / ("venv/Scripts/python.exe" if os.name == "nt" else "venv/bin/python"))
+    server = root / "terminal/serve/server.py"
+    _standin(server)
+    assert engines.report()["llm"] == "ok"
+    engines.activate(cfg, required=["llm"], environ=env)
+    assert env == {"DLFM_POLYSTRATA_DIR": str(root)}
+    for override, status in [
+        ("", "invalid"),
+        ("relative", "invalid"),
+        ("//host/share", "invalid"),
+        (str(tmp_path / "missing"), "missing"),
+    ]:
+        env["DLFM_POLYSTRATA_DIR"] = override
+        assert resolve_engines(cfg, environ=env).report()["llm"] == status
+    env["DLFM_LLM_SERVER_BIN"] = _standin(tmp_path / "bridge.exe")
+    assert resolve_engines(cfg, environ=env).require("llm") == env["DLFM_LLM_SERVER_BIN"]
+    server.write_bytes(b"")
+    assert engines.report()["llm"] == "invalid"
+    server.unlink()
+    assert engines.report()["llm"] == "missing"

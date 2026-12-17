@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
+import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -109,15 +111,77 @@ class GpuArbiter:
                 self.state.active_gpu_slot = GpuSlot.IDLE
 
 
+def _windows_job(pid: int) -> Callable[[], bool] | None:
+    """Keep a handle to this worker's descendants even if the launcher exits."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    process = kernel.OpenProcess(0x0100 | 0x0001, False, pid)  # SET_QUOTA | TERMINATE
+    try:
+        if not process or not kernel.AssignProcessToJobObject(job, process):
+            kernel.CloseHandle(job)
+            return None
+    finally:
+        if process:
+            kernel.CloseHandle(process)
+
+    def terminate() -> bool:
+        try:
+            return bool(kernel.TerminateJobObject(job, 1))
+        finally:
+            kernel.CloseHandle(job)
+
+    return terminate
+
+
+async def _kill_tree(pid: int) -> None:
+    if os.name == "nt":
+        # Use the system copy, never a taskkill.exe found in the working directory.
+        if "SystemRoot" not in os.environ:
+            return
+        tool = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
+        with suppress(OSError, subprocess.SubprocessError):
+            await asyncio.to_thread(
+                subprocess.run,
+                [str(tool), "/PID", str(pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=5,
+                check=True,
+            )
+    else:
+        with suppress(OSError):
+            os.killpg(pid, signal.SIGKILL)
+
+
 async def _reap(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
     # Cancellation can land while Windows is still creating the child.
     proc = await spawn
+    pid = getattr(proc, "pid", None)
+    terminate_job = getattr(proc, "_dlfm_terminate_job", None)
+    terminated = terminate_job is not None and terminate_job()
+    if not terminated and isinstance(pid, int) and pid > 0 and proc.returncode is None:
+        # taskkill needs a live parent to identify its descendants.
+        await _kill_tree(pid)
     if proc.returncode is None:
         with suppress(ProcessLookupError):
             proc.terminate()
         try:
             await asyncio.wait_for(proc.wait(), timeout=5)
         except TimeoutError:
+            if isinstance(pid, int) and pid > 0:
+                await _kill_tree(pid)
             with suppress(ProcessLookupError):
                 proc.kill()
     await proc.wait()
@@ -146,17 +210,24 @@ async def managed_process(
         for k, v in (os.environ if env is None else env).items()
         if k.upper() not in {"DISCORD_TOKEN", "DLFM_MCP_AUTH_TOKEN"}
     }
-    spawn = asyncio.create_task(
-        asyncio.create_subprocess_exec(
+
+    async def launch() -> asyncio.subprocess.Process:
+        proc = await asyncio.create_subprocess_exec(
             *args,
             shell=False,
+            start_new_session=os.name != "nt",
             cwd=cwd,
             env=child_env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE if capture_stdout else asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
-    )
+        pid = getattr(proc, "pid", None)
+        if os.name == "nt" and isinstance(pid, int) and pid > 0 and proc.returncode is None:
+            proc._dlfm_terminate_job = _windows_job(pid)
+        return proc
+
+    spawn = asyncio.create_task(launch())
     try:
         yield await asyncio.shield(spawn)
     finally:

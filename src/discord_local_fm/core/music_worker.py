@@ -8,7 +8,9 @@ import os
 import re
 import secrets
 import socket
-from pathlib import Path
+import stat
+from contextlib import suppress
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 
 import httpx
@@ -16,7 +18,9 @@ import httpx
 from discord_local_fm.config import GpuConfig, check_model_reference
 from discord_local_fm.core.gpu_arbiter import GpuArbiter, managed_process, run_process
 from discord_local_fm.core.models import GpuSlot, LyricsMode, TrackRequest
+from discord_local_fm.engines import _absolute_local, checked_stat
 
+_MAX_MP3_BYTES = 64 * 1024 * 1024
 _NUMBERED_FILE = re.compile(r"([0-9]+)-s[0-9]+\.(?:mp3|txt)", re.IGNORECASE)
 
 
@@ -82,6 +86,124 @@ def _next_stem(tracks_dir: Path, lyrics_dir: Path, seed: int) -> str:
     return f"{last + 1:04d}-s{seed}"
 
 
+def _native_models(root: Path | None) -> dict[str, Path]:
+    if root is None:
+        raise ValueError("am-server requires acemusic_models_dir")
+    try:
+        root = _absolute_local(str(root.expanduser().absolute()))
+        checked_stat(root)
+        root = check_model_reference(root, directory=True)
+        files = list(root.iterdir())
+        models = {}
+        for role in ("lm", "dit", "decoder"):
+            matches = [p for p in files if p.match(f"*-{role}-*.gguf", case_sensitive=False)]
+            if len(matches) != 1 or matches[0] in models.values():
+                raise ValueError(f"Expected exactly one distinct {role} GGUF")
+            model = _absolute_local(str(matches[0]))
+            info = checked_stat(model)
+            if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                raise ValueError(f"Expected nonempty {role} GGUF")
+            models[role] = model
+        return models
+    except OSError as exc:
+        raise ValueError("Cannot access am-server models") from exc
+
+
+def _native_options(config: GpuConfig, env: dict[str, str]) -> list[str]:
+    options = ["--low-vram"] if config.acemusic_low_vram else []
+    device = config.acemusic_device
+    if device is not None:
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9:_-]{0,31}", device):
+            raise ValueError("Invalid acemusic_device")
+        options.extend(["--device", device])
+    dirs = []
+    for directory in config.acemusic_extra_lib_dirs:
+        path = _absolute_local(str(directory))
+        try:
+            if os.pathsep in str(path) or not stat.S_ISDIR(checked_stat(path).st_mode):
+                raise ValueError("Invalid am-server library directory")
+        except OSError as exc:
+            raise ValueError("Cannot access am-server library directory") from exc
+        dirs.append(str(path))
+    if dirs:
+        if env.get("PATH"):
+            dirs.append(env["PATH"])
+        env["PATH"] = os.pathsep.join(dirs)
+    return options
+
+
+def _json_object(response: httpx.Response) -> dict:
+    if response.status_code != 200:
+        raise RuntimeError(f"am-server HTTP error ({response.status_code})")
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise RuntimeError("Invalid am-server JSON") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("Expected am-server JSON object")
+    return data
+
+
+async def _native_ready(
+    client: httpx.AsyncClient, server: asyncio.subprocess.Process, models: dict[str, Path]
+) -> None:
+    while server.returncode is None:
+        try:
+            health = await client.get("/health", timeout=2)
+            if _json_object(health).get("status") != "ok":
+                raise RuntimeError("Unexpected am-server health status")
+            props = _json_object(await client.get("/props", timeout=2))
+        except (httpx.ConnectError, httpx.TimeoutException):
+            await asyncio.sleep(0.5)
+            continue
+        if not isinstance(props.get("defaults"), dict) or any(
+            not isinstance(props.get(role), str) or PureWindowsPath(props[role]).name != model.name
+            for role, model in models.items()
+        ):
+            raise RuntimeError("Unexpected process or models on the am-server port")
+        if server.returncode is None:
+            return
+    raise RuntimeError("am-server exited during startup")
+
+
+async def _download_mp3(client: httpx.AsyncClient, job: str, output: Path) -> None:
+    async with client.stream("GET", "/job", params={"id": job, "stream": 0}) as response:
+        mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if response.status_code != 200 or mime != "audio/mpeg":
+            raise RuntimeError("Expected am-server MP3 response")
+        with output.open("xb") as file:
+            async for chunk in response.aiter_bytes():
+                if file.tell() + len(chunk) > _MAX_MP3_BYTES:
+                    raise RuntimeError("am-server MP3 exceeds size limit")
+                file.write(chunk)
+            if not file.tell():
+                raise RuntimeError("Empty am-server MP3")
+
+
+async def _native_job(
+    client: httpx.AsyncClient, server: asyncio.subprocess.Process, payload: dict, output: Path
+) -> None:
+    job = _json_object(await client.post("/synth", json=payload)).get("id")
+    if not isinstance(job, str) or not re.fullmatch(r"[0-9a-fA-F]{1,128}", job):
+        raise RuntimeError("Invalid am-server job ID")
+    try:
+        while server.returncode is None:
+            status = _json_object(await client.get("/job", params={"id": job})).get("status")
+            if status == "done" and server.returncode is None:
+                await _download_mp3(client, job, output)
+                return
+            if status != "running":
+                raise RuntimeError("am-server job did not complete")
+            await asyncio.sleep(0.5)
+        raise RuntimeError("am-server exited during generation")
+    except asyncio.CancelledError:
+        if server.returncode is None:
+            with suppress(Exception):
+                async with asyncio.timeout(1):
+                    await client.post("/job", params={"id": job, "cancel": 1}, timeout=1)
+        raise
+
+
 class MusicWorker:
     """Generate from an already translated caption and, in auto mode, prepared lyrics."""
 
@@ -93,12 +215,14 @@ class MusicWorker:
         *,
         startup_timeout: float = 300,
         generation_timeout: float = 1800,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.config = config
         self.arbiter = arbiter
         self.data_dir = data_dir.resolve()
         self.startup_timeout = startup_timeout
         self.generation_timeout = generation_timeout
+        self.transport = transport
 
     async def generate(
         self,
@@ -136,12 +260,20 @@ class MusicWorker:
     async def _generate(self, caption: str, duration: int, seed: int, lyrics: str | None) -> Path:
         binary = self.config.acemusic_bin
         model_dir = self.config.acemusic_models_dir
-        if model_dir is not None:
-            check_model_reference(model_dir, directory=True)
+        backend = self.config.acemusic_backend
+        native = backend == "am_server" or (
+            backend == "auto" and Path(binary).stem.lower() == "am-server"
+        )
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
         env.pop("ACEMUSIC_HOST", None)
-        env["ACEMUSIC_LOW_VRAM"] = "1" if self.config.acemusic_low_vram else "0"
-        await _check_default_service(binary, env)
+        if native:
+            models = _native_models(model_dir)
+            options = _native_options(self.config, env)
+        else:
+            if model_dir is not None:
+                check_model_reference(model_dir, directory=True)
+            env["ACEMUSIC_LOW_VRAM"] = "1" if self.config.acemusic_low_vram else "0"
+            await _check_default_service(binary, env)
 
         tracks_dir = self.data_dir / "tracks"
         lyrics_dir = self.data_dir / "lyrics"
@@ -154,18 +286,6 @@ class MusicWorker:
         # Keep the service's library and partial files out of the playable list.
         with TemporaryDirectory(dir=tracks_dir, prefix=".ace-") as staging:
             output = Path(staging) / target.name
-            args = [
-                binary,
-                "run",
-                caption,
-                "--seed",
-                str(seed),
-                "--duration",
-                str(duration),
-                "-o",
-                str(output),
-                "--quiet",
-            ]
             lyrics_path = lyrics_dir / f"{stem}.txt"
             wrote_lyrics = False
             try:
@@ -173,8 +293,34 @@ class MusicWorker:
                     with lyrics_path.open("x", encoding="utf-8", newline="") as file:
                         wrote_lyrics = True
                         file.write(lyrics)
-                    args.extend(["--lyrics-file", str(lyrics_path)])
-                await self._render(args, env, Path(staging) / "library")
+                if native:
+                    payload = {
+                        "caption": caption,
+                        "lyrics": lyrics or "",
+                        "duration": float(duration),
+                        "seed": seed,
+                        "lm_seed": seed,
+                        "streaming": False,
+                        "output_format": "mp3",
+                        "mp3_bitrate": self.config.acemusic_mp3_bitrate,
+                    }
+                    await self._render_native(models, options, env, payload, output)
+                else:
+                    args = [
+                        binary,
+                        "run",
+                        caption,
+                        "--seed",
+                        str(seed),
+                        "--duration",
+                        str(duration),
+                        "-o",
+                        str(output),
+                        "--quiet",
+                    ]
+                    if wrote_lyrics:
+                        args.extend(["--lyrics-file", str(lyrics_path)])
+                    await self._render(args, env, Path(staging) / "library")
                 if output.is_symlink() or not output.is_file() or output.stat().st_size == 0:
                     raise RuntimeError("ACE Music returned without a nonempty MP3")
                 # Publish atomically without replacing an existing recording.
@@ -187,6 +333,41 @@ class MusicWorker:
                     lyrics_path.unlink(missing_ok=True)
                 raise
         return target
+
+    async def _render_native(
+        self,
+        models: dict[str, Path],
+        options: list[str],
+        env: dict[str, str],
+        payload: dict,
+        output: Path,
+    ) -> None:
+        port = _unused_port()
+        args = [
+            self.config.acemusic_bin,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--max-batch",
+            "1",
+        ]
+        for role, model in models.items():
+            args.extend([f"--{role}", str(model)])
+        async with (
+            managed_process(args + options, env=env) as server,
+            httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port}",
+                trust_env=False,
+                follow_redirects=False,
+                transport=self.transport,
+                timeout=self.generation_timeout,
+            ) as client,
+        ):
+            async with asyncio.timeout(self.startup_timeout):
+                await _native_ready(client, server, models)
+            async with asyncio.timeout(self.generation_timeout):
+                await _native_job(client, server, payload, output)
 
     async def _render(self, args: list[str], env: dict[str, str], library: Path) -> None:
         # 'run' is a client, not a one-shot model process. '--staged' is a
