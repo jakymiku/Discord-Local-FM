@@ -1,4 +1,4 @@
-"""Guild-scoped slash commands. Listeners may only submit and inspect the queue/status."""
+"""Guild-scoped slash commands for listeners and station managers."""
 
 from __future__ import annotations
 
@@ -58,6 +58,35 @@ class RadioCommands(app_commands.Group, name="radio", description="ローカルF
     @app_commands.command(description="放送終了・切断")
     async def leave(self, interaction: discord.Interaction) -> None:
         await self.bot.change_voice(interaction, joining=False)
+
+    @app_commands.command(description="流れている曲（または直前の曲）をDiscordに貼って保存")
+    @app_commands.describe(
+        back="何曲前を保存するか（0=今の曲、1=1曲前、最大5）",
+        public="チャンネルに公開して貼る（falseで自分のみ）",
+    )
+    @app_commands.checks.cooldown(2, 30)
+    async def save(
+        self,
+        interaction: discord.Interaction,
+        back: app_commands.Range[int, 0, 5] = 0,
+        public: bool = True,
+    ) -> None:
+        if not await self.bot.allowed(interaction, listener=True):
+            return
+        await interaction.response.defer(ephemeral=not public, thinking=True)
+        if not await self.bot.allowed(interaction, listener=True):
+            return
+        try:
+            saved = self.bot.controller.save_favorite(
+                back=back, data_dir=self.bot.scheduler.data_dir
+            )
+        except ValueError:
+            await reply(interaction, "指定した位置に保存できる曲がありません。")
+            return
+        except OSError:
+            await reply(interaction, "曲を保存できませんでした。")
+            return
+        await self.bot.send_favorite(interaction, saved, public=public)
 
     @app_commands.command(description="曲を匿名でリクエスト（曲調・テーマも放送対象）")
     @app_commands.describe(

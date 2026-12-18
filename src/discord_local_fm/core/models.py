@@ -92,6 +92,14 @@ class IntelItem(BaseModel):
     fetched_at: datetime = Field(default_factory=datetime.now)
 
 
+class SavedTrack(BaseModel):
+    title: str
+    audio_path: Path
+    favorite_path: Path
+    filename: str
+    size_bytes: int
+
+
 class ShowSegment(BaseModel):
     kind: Literal["track", "announcement", "news"]
     audio_path: Path

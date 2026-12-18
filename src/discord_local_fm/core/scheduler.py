@@ -221,6 +221,7 @@ class Scheduler:
             self._play_index += 1
             self._last_played[item.audio_path] = self._play_index
             state.current_track_title = item.title or item.audio_path.stem
+            self.controller.record_played_track(item.audio_path, state.current_track_title)
             if self._realtime:
                 self._since_news += 1
         else:

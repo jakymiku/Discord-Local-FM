@@ -6,14 +6,15 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from contextlib import closing, suppress
 
 import discord
 from discord import app_commands
 
 from discord_local_fm.core.controller import RadioController
+from discord_local_fm.core.intel_fetcher import clean_text
 from discord_local_fm.core.mixer import PCMSource
-from discord_local_fm.core.models import RadioMode, ShowManifest, ShowSegment
+from discord_local_fm.core.models import RadioMode, SavedTrack, ShowManifest, ShowSegment
 from discord_local_fm.core.scheduler import Scheduler
 from discord_local_fm.core.spectrum import Spectrum
 
@@ -122,6 +123,24 @@ class RadioBot(discord.Client):
                 return True
             await reply(interaction, "Botにチャンネルの閲覧・接続・発言権限が必要です。")
         return False
+
+    async def send_favorite(
+        self, interaction: discord.Interaction, saved: SavedTrack, *, public: bool
+    ) -> None:
+        if saved.size_bytes > 8 * 1024 * 1024:
+            await reply(interaction, "8 MiBを超えるため、ローカルにのみ保存しました。")
+            return
+        title = clean_text(saved.title, 100)
+        if "/" in title or "\\" in title:
+            title = ""
+        safe_title = discord.utils.escape_markdown(title or "タイトルなし")
+        with closing(discord.File(saved.favorite_path, filename=saved.filename)) as attachment:
+            await interaction.followup.send(
+                f"保存しました：**{safe_title}**",
+                file=attachment,
+                ephemeral=not public,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
     async def change_voice(self, interaction: discord.Interaction, *, joining: bool) -> None:
         if not await self.allowed(interaction, joining=joining):

@@ -235,3 +235,56 @@ async def test_news_sequence_is_atomic_and_consecutive(radio, tmp_path):
     assert await titles(scheduler, 1) == ["song"]
     scheduler.request_news()
     assert await titles(scheduler, 4) == ["0", "1", "2", "song"]
+
+
+async def test_save_history_through_talk(radio, tmp_path):
+    first = clip(tmp_path, "first")
+    second = clip(tmp_path, "second")
+    talk = clip(tmp_path, "talk", "announcement")
+    scheduler = Scheduler(
+        radio,
+        data_dir=tmp_path,
+        batch_producer=AsyncMock(return_value=[first, second, talk]),
+        news_producer=AsyncMock(return_value=clip(tmp_path, "news", "news")),
+    )
+    assert await titles(scheduler, 3) == ["first", "second", "talk"]
+    assert radio.save_favorite(data_dir=tmp_path).title == "second"
+    scheduler.request_news()
+    assert await titles(scheduler, 1) == ["news"]
+    for back, item in enumerate((second, first)):
+        saved = radio.save_favorite(back=back, data_dir=tmp_path)
+        assert saved.audio_path == item.audio_path
+        assert saved.favorite_path == tmp_path / "favorites" / item.audio_path.name
+        assert saved.favorite_path.read_bytes() == item.audio_path.read_bytes()
+    radio.record_played_track(second.audio_path, "updated")
+    assert radio.save_favorite(data_dir=tmp_path).title == "updated"
+    assert radio.save_favorite(back=1, data_dir=tmp_path).title == "first"
+
+
+def test_save_rejects_invalid_history(radio, tmp_path):
+    with pytest.raises(ValueError, match="保存できる再生済みの曲がありません"):
+        radio.save_favorite(data_dir=tmp_path)
+    for back in (-1, 6):
+        with pytest.raises(ValueError):
+            radio.save_favorite(back=back, data_dir=tmp_path)
+    voice = clip(tmp_path, "speech", "announcement")
+    song = clip(tmp_path, "song")
+    for path in (voice.audio_path, tmp_path / "tracks/../tracks/song.wav"):
+        radio.record_played_track(path, "unsafe")
+        with pytest.raises(ValueError):
+            radio.save_favorite(data_dir=tmp_path)
+    assert not (tmp_path / "favorites").exists()
+    radio.record_played_track(song.audio_path, "ok")
+    saved = radio.save_favorite(data_dir=tmp_path)
+    saved.favorite_path.write_bytes(b"x" * saved.size_bytes)
+    radio.save_favorite(data_dir=tmp_path)
+    assert saved.favorite_path.read_bytes() == b"x" * saved.size_bytes
+
+
+@pytest.mark.parametrize(
+    ("title", "stem"),
+    [("../evil", "evil"), ("a:b*c?", "abc"), ("-..*\x00", "song"), ("街" * 80, "街" * 64)],
+)
+def test_safe_attachment_name(radio, tmp_path, title, stem):
+    radio.record_played_track(clip(tmp_path, "song").audio_path, title)
+    assert radio.save_favorite(data_dir=tmp_path).filename == stem + ".wav"

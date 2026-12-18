@@ -97,6 +97,14 @@ def _tools(controller: RadioController, prebake: Prebake | None) -> list[Tool]:
         return controller.get_status().model_dump(mode="json")
 
     @expose
+    async def radio_save_favorite(
+        back: Annotated[StrictInt, Field(ge=0, le=5)] = 0,
+    ) -> dict[str, object]:
+        """Save the current or a recent song locally and return its metadata."""
+        saved = controller.save_favorite(back=back)
+        return saved.model_dump(include={"title", "filename", "size_bytes"})
+
+    @expose
     async def radio_queue_track(
         mood: Mood,
         lyrics_mode: LyricsMode = LyricsMode.INSTRUMENTAL,

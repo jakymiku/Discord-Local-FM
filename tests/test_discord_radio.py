@@ -131,6 +131,7 @@ async def test_offline_creation_minimal_intents_and_single_guild_sync(station):
     commands = {option["name"]: option for option in group.to_dict(bot.tree)["options"]}
     assert set(commands) == {
         "join",
+        "save",
         "leave",
         "queue",
         "queue_list",
@@ -361,3 +362,50 @@ async def test_volume_and_local_weather(station):
     assert "静岡の天気" in await invoke(s.bot, "news", s.admin(), area="静岡")
     assert "対応していない" in await invoke(s.bot, "news", s.admin(), area="架空都市")
     news.assert_called_once_with(None, "静岡")
+
+
+@pytest.mark.parametrize("public,back", [(True, 0), (False, 1)])
+async def test_save_attachment(station, tmp_path, public, back):
+    s = station
+    await invoke(s.bot, "join", s.admin())
+    tracks = tmp_path / "tracks"
+    tracks.mkdir()
+    for name in ("first", "second"):
+        path = tracks / f"{name}.mp3"
+        path.write_bytes(name.encode())
+        s.ctrl.record_played_track(path, name + "** @everyone https://example.org")
+    actor = s.listener()
+    cmd = s.bot.tree.get_command("radio", guild=s.bot.scope).get_command("save")
+    await cmd.callback(cmd.binding, actor, public=public, back=back)
+    actor.response.defer.assert_awaited_once_with(ephemeral=not public, thinking=True)
+    args, kwargs = actor.followup.send.call_args
+    expected = "first" if back else "second"
+    assert expected in args[0] and str(tmp_path) not in args[0]
+    assert "@everyone" not in args[0] and "https" not in args[0]
+    assert kwargs["ephemeral"] is not public
+    assert kwargs["allowed_mentions"].to_dict() == {"parse": []}
+    attachment = kwargs["file"]
+    assert isinstance(attachment, discord.File)
+    assert attachment.filename.startswith(expected) and attachment.filename.endswith(".mp3")
+    assert str(tmp_path) not in attachment.filename
+    assert attachment.fp.name == str(tmp_path / "favorites" / f"{expected}.mp3")
+    assert attachment.fp.closed
+
+
+async def test_save_no_attachment(station, tmp_path):
+    s = station
+    await invoke(s.bot, "join", s.admin())
+    actor = s.listener()
+    message = await invoke(s.bot, "save", actor, public=False)
+    assert "保存できる曲" in message and str(tmp_path) not in message
+    assert "file" not in actor.followup.send.call_args.kwargs
+    path = tmp_path / "tracks" / "large.mp3"
+    path.parent.mkdir()
+    with path.open("wb") as stream:
+        stream.truncate(8 * 1024 * 1024 + 1)
+    s.ctrl.record_played_track(path, "large")
+    actor = s.listener()
+    message = await invoke(s.bot, "save", actor, public=False)
+    assert "ローカル" in message and str(tmp_path) not in message
+    assert "file" not in actor.followup.send.call_args.kwargs
+    assert (tmp_path / "favorites" / path.name).stat().st_size == path.stat().st_size

@@ -53,6 +53,7 @@ async def test_stdio_cli_handshake_tools_and_error(tmp_path):
         tools = (await client.list_tools()).tools
         assert {tool.name for tool in tools} == {
             "radio_get_status",
+            "radio_save_favorite",
             "radio_queue_track",
             "radio_set_batch",
             "radio_prebake_show",
@@ -289,3 +290,23 @@ async def test_volume_and_area(controller):
     with pytest.raises(ToolError):
         await call(server, "trigger_news", area="月面")
     assert requests == [(None, "札幌")]
+
+
+async def test_save_favorite(controller, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    server = create_server(controller)
+    with pytest.raises(ToolError):
+        await call(server, "save_favorite")
+    path = tmp_path / "data/tracks/song.mp3"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"audio")
+    controller.record_played_track(path, "街の灯り")
+    assert await call(server, "save_favorite") == {
+        "title": "街の灯り",
+        "filename": "街の灯り.mp3",
+        "size_bytes": 5,
+    }
+    assert (tmp_path / "data/favorites/song.mp3").read_bytes() == b"audio"
+    for back in (-1, 6, True, "0"):
+        with pytest.raises(ToolError):
+            await call(server, "save_favorite", back=back)
