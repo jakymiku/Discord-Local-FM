@@ -91,3 +91,47 @@ async def test_queue_dialog_keeps_shortcuts_local_and_escapes_text(
         await pilot.press("enter", "a", "j", "escape")
         assert queue.has_focus
         assert controller.get_status().queued_requests == 2
+
+
+async def test_saved_show_picker_and_duration(controller):
+    from discord_local_fm.core.models import ShowManifest
+    from discord_local_fm.tui.app import ChoiceDialog
+
+    show = ShowManifest(
+        show_id="show_20261218_1149",
+        target_minutes=120,
+        dj_id="dj_1",
+        mood="ピアノ",
+    )
+    durations = []
+
+    async def bake(minutes):
+        durations.append(minutes)
+        return show
+
+    app = RadioApp(controller, live=True, prebake=bake, list_shows=lambda: [show])
+    async with app.run_test() as pilot:
+        await pilot.press("p", "down", "enter")
+        await pilot.pause()
+        assert durations == [120]
+        await pilot.press("p", "escape")
+        assert durations == [120]
+        await pilot.press("l")
+        await pilot.pause()
+        assert isinstance(app.screen, ChoiceDialog)
+        assert "120分" in str(app.screen.query_one(OptionList).get_option_at_index(0).prompt)
+        await pilot.press("enter")
+        assert controller.get_status().active_show_id == show.show_id
+        assert controller.get_status().mode == RadioMode.GAMEMODE
+
+
+async def test_spectrum_toggle(controller):
+    app = RadioApp(controller, live=True, spectrum=lambda: "▁▃▆")
+    async with app.run_test() as pilot:
+        await pilot.pause(.2)
+        spectrum = app.query_one("#spectrum", Static)
+        assert "▁▃▆" in str(spectrum.render())
+        await pilot.press("s")
+        assert not spectrum.display
+        await pilot.press("s")
+        assert spectrum.display

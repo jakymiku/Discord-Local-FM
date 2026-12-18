@@ -69,13 +69,19 @@ Irodoriのトークナイザーやコーデック等は別途、
 
 - `uv run dlfm --check-engines`: 実行せずパスを確認。
 - `uv run dlfm --smoke`: 実モデルで短い曲とDJトークを作って混ぜる。Discordには接続しない。
-- `uv run dlfm --discord --headless`: 設定した単一サーバーのDiscord Botを起動。
+- `uv run dlfm --discord`: 設定した単一サーバーのDiscord Botと操作画面を起動。
+  `p` で60／120／180分の番組を作り、`l` で保存済み番組を選ぶとゲームモードに切り替わる。
+  VCへの接続は許可された管理者が `/radio join` で行う。
+- `s` でAceRadio風スペクトラムの表示切替。VCに送る実際のミックスだけを表示し、
+  マイク・追加の音声デコード・GPUは使わない。
+- `uv run dlfm --discord --headless`: 操作画面・スペクトラムなしでDiscord Botを起動。
 - `uv run dlfm --mcp --headless`: MCPを起動。HTTPはループバック＋トークン必須。stdioは同時起動不可。
 - `uv run dlfm --discord --mcp`: HTTPを設定済みの場合に、Bot・MCP・TUIが同じ状態を共有。
 
 各サービスの組み合わせと音声品質、12 GB機での実際の速度・VRAM解放は
 [実機テスト手順](docs/WINDOWS_HANDOFF.md) に従って確認してください。
 公開のニュース取得は `intel.enabled = true` を設定した場合だけ動きます。
+[放送の耐久チェック](docs/PLAYOUT_SOAK.md) はDiscordに接続せずに仮想60分を検証します。
 
 ## クレジット・関連OSS
 

@@ -238,6 +238,24 @@ class Prebaker:
         self.planner, self.music, self.tts = planner, music, tts
         self.data_dir = data_dir.resolve()
 
+    def list_shows(self) -> list[ShowManifest]:
+        """Read finished shows newest first, skipping broken and linked files."""
+        try:
+            directory = _directory(self.data_dir.resolve(), "shows")
+            candidates = sorted(directory.glob("show_*.json"), reverse=True)
+        except (OSError, ValueError):
+            return []
+        shows = []
+        # Cap disk work per list action, even on a very old archive.
+        for candidate in candidates[:100]:
+            try:
+                shows.append(self.load(candidate.stem))
+            except (OSError, ValueError):
+                continue
+        return sorted(
+            shows, key=lambda show: (show.created_at.isoformat(), show.show_id), reverse=True
+        )
+
     def load(self, show_id: str) -> ShowManifest:
         return load_manifest(show_id, self.data_dir)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from uuid import uuid4
 
@@ -62,6 +63,33 @@ class TrackDialog(ModalScreen[str | None]):
             self.query_one("#hint", Static).update("曲調を入力してください    Esc キャンセル")
 
 
+class ChoiceDialog(ModalScreen[str | None]):
+    """Arrow-key picker shared by the duration and saved-show menus."""
+
+    BINDINGS = [("escape", "dismiss", "戻る"), ("space", "choose", "決定")]
+
+    def __init__(self, title: str, choices: list[tuple[str, str]]) -> None:
+        super().__init__()
+        self.prompt = title
+        self.choices = choices
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(self.prompt, markup=False)
+            yield OptionList(*(Option(Text(label), id=key) for key, label in self.choices))
+            yield Static("↑↓ 選択    Enter 決定    Esc 戻る")
+
+    def on_mount(self) -> None:
+        self.query_one(OptionList).focus()
+
+    def action_choose(self) -> None:
+        self.query_one(OptionList).action_select()
+
+    @on(OptionList.OptionSelected)
+    def select_choice(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option_id)
+
+
 class RadioApp(App[None]):
     """Local preview only; no worker, network client or audio output is started."""
 
@@ -77,6 +105,8 @@ class RadioApp(App[None]):
         ("n", "skip", "次の曲"),
         ("r", "news", "ニュース"),
         ("p", "prebake", "作り置き"),
+        ("l", "shows", "保存番組"),
+        ("s", "spectrum_toggle", "スペクトラム"),
         ("q", "quit", "終了"),
     ]
     CSS = """
@@ -98,6 +128,13 @@ class RadioApp(App[None]):
         width: 58; max-width: 98%; height: auto; padding: 1;
         border: round #82e1c5; background: #15222f;
     }
+    ChoiceDialog { align: center middle; background: black 60%; }
+    ChoiceDialog Vertical {
+        width: 78; max-width: 98%; height: 15; max-height: 95%;
+        padding: 1; border: round #82e1c5; background: #15222f;
+    }
+    ChoiceDialog OptionList { width: 1fr; }
+    #spectrum { color: #82e1c5; }
     TrackDialog #hint { color: #82e1c5; }
     """
 
@@ -106,11 +143,16 @@ class RadioApp(App[None]):
         controller: RadioController,
         *,
         live: bool = False,
-        prebake: Callable[[], Awaitable[ShowManifest]] | None = None,
+        prebake: Callable[[int], Awaitable[ShowManifest]] | None = None,
+        list_shows: Callable[[], list[ShowManifest]] | None = None,
+        spectrum: Callable[[], str | Text] | None = None,
     ) -> None:
         super().__init__()
         self.live = live
         self.prebake = prebake
+        self.list_shows = list_shows
+        self.spectrum = spectrum
+        self._show_spectrum = spectrum is not None
         self._snapshot: tuple | None = None
         self.controller = controller
         self.presets = {
@@ -125,11 +167,15 @@ class RadioApp(App[None]):
         yield Static(f"Discord Local FM     {state}", id="banner")
         yield Static(id="status", markup=False)
         yield Static(id="station", markup=False)
+        if self.spectrum is not None:
+            yield Static(id="spectrum", markup=False)
         with Horizontal(id="panels"):
             yield OptionList("＋ 曲を追加", id="queue")
             yield OptionList(id="controls")
         yield Static(
-            "←→ 移動  ↑↓ 選択  Enter 決定  a 曲追加  d DJ  b バッチ  g ゲーム  q 終了", id="keys"
+            "←→ 移動  ↑↓ 選択  Enter 決定  a 曲追加  d DJ  b バッチ  g ゲーム"
+            "  p 作り置き  l 保存番組  q 終了",
+            id="keys",
         )
         yield Static("キューと設定の変更は終了時に消えます。", id="notice")
 
@@ -140,6 +186,18 @@ class RadioApp(App[None]):
         self.action_focus_queue()
         if self.live:
             self.set_interval(0.5, self._refresh_shared)
+        if self.spectrum is not None:
+            self.set_interval(0.125, self._refresh_spectrum)
+
+    def _refresh_spectrum(self) -> None:
+        if self.spectrum is not None and self._show_spectrum:
+            if not isinstance(self.screen, ModalScreen):
+                self.query_one("#spectrum", Static).update(self.spectrum())
+
+    def action_spectrum_toggle(self) -> None:
+        if self.spectrum is not None:
+            self._show_spectrum = not self._show_spectrum
+            self.query_one("#spectrum", Static).display = self._show_spectrum
 
     def _refresh_shared(self) -> None:
         if isinstance(self.screen, ModalScreen):
@@ -264,19 +322,71 @@ class RadioApp(App[None]):
         else:
             self.notify("ニュース枠を予約しました。")
 
+    def action_shows(self) -> None:
+        if self.controller.get_status().mode == RadioMode.PREBAKING:
+            self.notify("作り置きが完了してから保存番組を選んでください。", severity="warning")
+            return
+        if self.list_shows is None:
+            self.notify("保存番組の再生はサービス操作モードで使えます。")
+            return
+        self.run_worker(self._open_shows(), name="show-list", exclusive=True, group="show-list")
+
+    async def _open_shows(self) -> None:
+        assert self.list_shows is not None
+        try:
+            shows = await asyncio.to_thread(self.list_shows)
+        except (OSError, ValueError):
+            self.notify("保存番組の一覧を読み込めませんでした。", severity="warning")
+            return
+        if not shows:
+            self.notify("保存番組はありません。p キーで作り置きできます。")
+            return
+        choices = []
+        for show in shows:
+            title = next((s.title for s in show.segments if s.kind == "track" and s.title), "")
+            label = " ".join((title or show.mood).split())[:48]
+            stamp = show.created_at.strftime("%m/%d %H:%M")
+            choices.append((show.show_id, f"{stamp}  約{show.target_minutes}分  {label}"))
+        if not isinstance(self.screen, ModalScreen):
+            self.push_screen(ChoiceDialog("保存番組をゲームモードで流す", choices), self._play_show)
+
+    def _play_show(self, show_id: str | None) -> None:
+        if show_id and self.controller.get_status().mode == RadioMode.PREBAKING:
+            self.notify("作り置きが完了してから保存番組を選んでください。", severity="warning")
+            return
+        if show_id:
+            self.controller.set_gamemode(True, show_id=show_id)
+            self._sync_controls()
+            self.notify("保存番組を選びました。", markup=False)
+
     def action_prebake(self) -> None:
         if self.prebake is None:
             self.notify("作り置きはサービス操作モードで使えます。")
             return
-        if any(worker.name == "prebake" for worker in self.workers):
+        if self.controller.get_status().mode == RadioMode.GAMEMODE:
+            self.notify("先にゲームモードを解除してください。", severity="warning")
+            return
+        if self.controller.get_status().mode == RadioMode.PREBAKING or any(
+            worker.name == "prebake" for worker in self.workers
+        ):
             self.notify("作り置きを生成中です。")
             return
-        self.run_worker(self._bake(), name="prebake")
+        self.push_screen(
+            ChoiceDialog(
+                "番組の長さを選ぶ",
+                [(str(minutes), f"{minutes}分の番組") for minutes in (60, 120, 180)],
+            ),
+            self._begin_bake,
+        )
 
-    async def _bake(self) -> None:
+    def _begin_bake(self, minutes: str | None) -> None:
+        if minutes is not None:
+            self.run_worker(self._bake(int(minutes)), name="prebake")
+
+    async def _bake(self, minutes: int) -> None:
         assert self.prebake is not None
         try:
-            manifest = await self.prebake()
+            manifest = await self.prebake(minutes)
         except Exception:
             self.notify(
                 "作り置きに失敗しました。エンジン設定を確認してください。", severity="error"

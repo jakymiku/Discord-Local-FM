@@ -147,12 +147,21 @@ async def _run_station(
 
     station = create_station(cfg, djs, data_dir=data_dir)
     tasks: list[Coroutine] = []
+    spectrum = None
+    if enable_discord and with_tui:
+        from discord_local_fm.core.spectrum import Spectrum
+
+        spectrum = Spectrum()
     if enable_discord:
         from discord_local_fm.bot.discord_radio import create_bot
 
         async def discord_service() -> None:
             bot = create_bot(
-                station.controller, station.scheduler, prebake=station.prebake, ffmpeg=ffmpeg
+                station.controller,
+                station.scheduler,
+                prebake=station.prebake,
+                ffmpeg=ffmpeg,
+                spectrum=spectrum,
             )
             async with bot:
                 await bot.start(discord_token)
@@ -165,7 +174,15 @@ async def _run_station(
     if with_tui and not stdio:
         from discord_local_fm.tui.app import RadioApp
 
-        tasks.append(RadioApp(station.controller, live=True, prebake=station.prebake).run_async())
+        tasks.append(
+            RadioApp(
+                station.controller,
+                live=True,
+                prebake=station.prebake,
+                list_shows=station.list_shows,
+                spectrum=spectrum.render_colored if spectrum is not None else None,
+            ).run_async()
+        )
     await _run_until_one_stops(tasks)
 
 

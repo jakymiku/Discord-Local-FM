@@ -128,6 +128,10 @@ class Station:
         # Prebaker already holds the LLM slot for the entire script.
         return await self._session.run_in_slot(lambda client: show_planner(client)(dj, plan, mood))
 
+    def list_shows(self) -> list[ShowManifest]:
+        """Return replayable local show packs for the station UI."""
+        return self._baker.list_shows()
+
     async def prebake(
         self, minutes: int | None = None, *, mood: str | None = None, dj_id: str | None = None
     ) -> ShowManifest:

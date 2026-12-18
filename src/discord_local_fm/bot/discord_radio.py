@@ -15,6 +15,7 @@ from discord_local_fm.core.controller import RadioController
 from discord_local_fm.core.mixer import PCMSource
 from discord_local_fm.core.models import RadioMode, ShowManifest, ShowSegment
 from discord_local_fm.core.scheduler import Scheduler
+from discord_local_fm.core.spectrum import Spectrum
 
 Prebake = Callable[..., Awaitable[ShowManifest]]
 log = logging.getLogger(__name__)
@@ -60,6 +61,7 @@ class RadioBot(discord.Client):
         *,
         prebake: Prebake | None = None,
         ffmpeg: str = "ffmpeg",
+        spectrum: Spectrum | None = None,
     ) -> None:
         from .commands import RadioCommands
 
@@ -73,6 +75,7 @@ class RadioBot(discord.Client):
         self.controller = controller
         self.scheduler = scheduler
         self.ffmpeg = ffmpeg
+        self._spectrum = spectrum
         self.tree = StationTree(self)
         self.tree.add_command(RadioCommands(self), guild=self.scope)
         self.tree.error(command_error)
@@ -177,10 +180,27 @@ class RadioBot(discord.Client):
             with suppress(RuntimeError):
                 loop.call_soon_threadsafe(finish, error)
 
-        source = PCMSource(segment, data_dir=self.scheduler.data_dir, executable=self.ffmpeg)
+        spectrum = self._spectrum
+        if spectrum is None:
+            source = PCMSource(segment, data_dir=self.scheduler.data_dir, executable=self.ffmpeg)
+        else:
+            token = spectrum.begin()
+
+            def tap(frame: bytes) -> None:
+                spectrum.feed(token, frame)
+
+            try:
+                source = PCMSource(
+                    segment, data_dir=self.scheduler.data_dir, executable=self.ffmpeg, on_pcm=tap
+                )
+            except BaseException:
+                spectrum.end(token)
+                raise
         try:
             voice.play(source, after=after)
-        except Exception:
+        except BaseException:
+            if spectrum is not None:
+                spectrum.end(token)
             source.cleanup()  # Ownership transfers to discord.py only after a successful play.
             raise
         self._finished = done
@@ -190,6 +210,8 @@ class RadioBot(discord.Client):
             if await done and (played := getattr(self.scheduler, "played", None)):
                 played(segment)
         finally:
+            if spectrum is not None:
+                spectrum.end(token)
             self._finished = None
             if not done.done():
                 done.cancel()
@@ -280,5 +302,6 @@ def create_bot(
     *,
     prebake: Prebake | None = None,
     ffmpeg: str = "ffmpeg",
+    spectrum: Spectrum | None = None,
 ) -> RadioBot:
-    return RadioBot(controller, scheduler, prebake=prebake, ffmpeg=ffmpeg)
+    return RadioBot(controller, scheduler, prebake=prebake, ffmpeg=ffmpeg, spectrum=spectrum)

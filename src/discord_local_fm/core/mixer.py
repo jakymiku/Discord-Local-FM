@@ -6,7 +6,8 @@ import math
 import os
 import stat
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import suppress
 from pathlib import Path, PureWindowsPath
 
 from discord import AudioSource
@@ -127,8 +128,14 @@ class PCMSource(AudioSource):
     _process: subprocess.Popen[bytes] | None = None
 
     def __init__(
-        self, segment: ShowSegment, *, data_dir: Path = Path("data"), executable: str = "ffmpeg"
+        self,
+        segment: ShowSegment,
+        *,
+        data_dir: Path = Path("data"),
+        executable: str = "ffmpeg",
+        on_pcm: Callable[[bytes], None] | None = None,
     ) -> None:
+        self._on_pcm = on_pcm
         self._process = subprocess.Popen(
             build_ffmpeg_args(segment, data_dir=data_dir, executable=executable),
             stdin=subprocess.DEVNULL,
@@ -150,7 +157,11 @@ class PCMSource(AudioSource):
         frame = process.stdout.read(FRAME_BYTES)
         if frame:
             # A partial final block is not a reason to discard the last syllable.
-            return frame.ljust(FRAME_BYTES, b"\0")
+            frame = frame.ljust(FRAME_BYTES, b"\0")
+            if self._on_pcm is not None:
+                with suppress(Exception):
+                    self._on_pcm(frame)
+            return frame
         try:
             code = process.wait(timeout=5)
         finally:
