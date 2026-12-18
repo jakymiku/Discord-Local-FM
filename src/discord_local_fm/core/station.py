@@ -100,7 +100,7 @@ class Station:
             config,
             self.controller.gpu,
             planner=self._plan_show,
-            music=runtime.music.generate,
+            music=self._prebake_music,
             tts=runtime.tts.synthesize,
             data_dir=data_dir,
         )
@@ -140,11 +140,31 @@ class Station:
             minutes=minutes,
         )
 
+    async def _prebake_music(
+        self, req: TrackRequest, caption: str, *, lyrics: str | None = None
+    ) -> Path:
+        gpu = self.controller.config.gpu
+        if gpu.yue2_enabled and gpu.yue2_prebake:
+            return await self.runtime.music.generate(req, caption, lyrics=lyrics, use_yue2=True)
+        return await self.runtime.music.generate(req, caption, lyrics=lyrics)
+
     async def _track(
         self, req: TrackRequest, caption: str, title: str, lyrics: str | None = None
     ) -> ShowSegment:
         self._live()
-        path = await self.runtime.music.generate(req, caption, lyrics=lyrics)
+        gpu = self.controller.config.gpu
+        now = time.monotonic()
+        remaining = self.scheduler.remaining()
+        if (
+            gpu.yue2_enabled and gpu.yue2_live
+            and remaining is not None and remaining > gpu.yue2_live_reserve_sec
+        ):
+            path = await self.runtime.music.generate(
+                req, caption, lyrics=lyrics, use_yue2=True,
+                yue2_deadline=now + remaining - gpu.yue2_live_reserve_sec,
+            )
+        else:
+            path = await self.runtime.music.generate(req, caption, lyrics=lyrics)
         path = resolve_audio_path(path, data_dir=self.data_dir)
         self.scheduler.remember(path, req.duration_sec)
         return ShowSegment(kind="track", audio_path=path, title=title)

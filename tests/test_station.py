@@ -283,3 +283,34 @@ async def test_live_speech_rejects_linked_directory(rig, tmp_path):
     rig.radio.queue_track(TrackRequest(request_id="1", mood="test"))
     assert await rig.queue.next_segment() is None
     assert not list(target.iterdir()) and len(rig.radio.request_queue) == 1
+
+
+@pytest.mark.parametrize(("enabled", "live", "runway", "expected"), [
+    (False, True, 100, False),
+    (True, False, 100, False),
+    (True, True, None, False),
+    (True, True, 20, False),
+    (True, True, 90, True),
+])
+async def test_yue2_live_uses_only_buffer_with_opt_in(
+    rig, monkeypatch, enabled, live, runway, expected
+):
+    gpu = rig.radio.config.gpu
+    gpu.yue2_enabled, gpu.yue2_live = enabled, live
+    monkeypatch.setattr(rig.queue, "remaining", lambda: runway)
+    generate = AsyncMock(return_value=wav(rig.station.data_dir / "tracks" / "next.wav"))
+    monkeypatch.setattr(rig.runtime.music, "generate", generate)
+    await rig.station._track(TrackRequest(request_id="test", mood="jazz"), "jazz", "Next")
+    opts = generate.await_args.kwargs
+    assert opts.get("use_yue2", False) is expected
+    assert ("yue2_deadline" in opts) is expected
+
+
+@pytest.mark.parametrize(("prebake", "expected"), [(False, False), (True, True)])
+async def test_yue2_prebake_opt_in_independent_of_live(rig, monkeypatch, prebake, expected):
+    gpu = rig.radio.config.gpu
+    gpu.yue2_enabled, gpu.yue2_prebake = True, prebake
+    generate = AsyncMock()
+    monkeypatch.setattr(rig.runtime.music, "generate", generate)
+    await rig.station._prebake_music(TrackRequest(request_id="test", mood="jazz"), "jazz")
+    assert generate.await_args.kwargs.get("use_yue2", False) is expected

@@ -4,22 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import secrets
+import shutil
 import socket
 import stat
 from contextlib import suppress
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 import httpx
 
 from discord_local_fm.config import GpuConfig, check_model_reference
 from discord_local_fm.core.gpu_arbiter import GpuArbiter, managed_process, run_process
 from discord_local_fm.core.models import GpuSlot, LyricsMode, TrackRequest
+from discord_local_fm.core.yue2_engine import get_ace_codes, render_yue2
 from discord_local_fm.engines import _absolute_local, checked_stat
 
+_LOG = logging.getLogger(__name__)
 _MAX_MP3_BYTES = 64 * 1024 * 1024
 _NUMBERED_FILE = re.compile(r"([0-9]+)-s[0-9]+\.(?:mp3|txt)", re.IGNORECASE)
 
@@ -181,8 +186,14 @@ async def _download_mp3(client: httpx.AsyncClient, job: str, output: Path) -> No
 
 
 async def _native_job(
-    client: httpx.AsyncClient, server: asyncio.subprocess.Process, payload: dict, output: Path
-) -> None:
+    client: httpx.AsyncClient,
+    server: asyncio.subprocess.Process,
+    payload: dict,
+    output: Path,
+    *,
+    want_codes: bool = False,
+    codes_deadline: float | None = None,
+) -> str | None:
     job = _json_object(await client.post("/synth", json=payload)).get("id")
     if not isinstance(job, str) or not re.fullmatch(r"[0-9a-fA-F]{1,128}", job):
         raise RuntimeError("Invalid am-server job ID")
@@ -191,7 +202,21 @@ async def _native_job(
             status = _json_object(await client.get("/job", params={"id": job})).get("status")
             if status == "done" and server.returncode is None:
                 await _download_mp3(client, job, output)
-                return
+                if want_codes:
+                    try:
+                        seconds = (
+                            10 if codes_deadline is None else min(10, codes_deadline - monotonic())
+                        )
+                        if seconds <= 0:
+                            return None
+                        async with asyncio.timeout(seconds):
+                            return await get_ace_codes(client, job)
+                    except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+                        _LOG.warning(
+                            "ACE music codes unavailable; retaining ACE audio (%s)",
+                            type(exc).__name__,
+                        )
+                return None
             if status != "running":
                 raise RuntimeError("am-server job did not complete")
             await asyncio.sleep(0.5)
@@ -202,6 +227,29 @@ async def _native_job(
                 async with asyncio.timeout(1):
                     await client.post("/job", params={"id": job, "cancel": 1}, timeout=1)
         raise
+
+
+def _save_comparison(
+    target: Path, ace: Path, selected: Path, ace_seconds: float, yue2_seconds: float | None
+) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.mkdir()  # refuse to overwrite a previous comparison
+    items = [("ace.mp3", ace)]
+    if selected != ace:
+        items.append(("yue2.mp3", selected))
+    for name, source in items:
+        with source.open("rb") as incoming, (target / name).open("xb") as outgoing:
+            shutil.copyfileobj(incoming, outgoing)
+    with (target / "timings.json").open("x", encoding="utf-8") as report:
+        json.dump(
+            {
+                "ace_seconds": ace_seconds,
+                "yue2_seconds": yue2_seconds,
+                "selected": "yue2" if selected != ace else "ace",
+            },
+            report,
+            indent=2,
+        )
 
 
 class MusicWorker:
@@ -231,6 +279,9 @@ class MusicWorker:
         *,
         lyrics: str | None = None,
         seed: int | None = None,
+        use_yue2: bool = False,
+        yue2_deadline: float | None = None,
+        comparison_dir: Path | None = None,
     ) -> Path:
         caption = caption.strip()
         if not caption or caption.startswith("-") or "\x00" in caption or len(caption) > 4096:
@@ -252,18 +303,52 @@ class MusicWorker:
         duration = request.duration_sec
         if type(duration) is not int or not 30 <= duration <= 600:
             raise ValueError("Track duration must be between 30 and 600 seconds")
+        if not use_yue2 and comparison_dir is None:
+            return await self.arbiter.run(
+                GpuSlot.MUSIC, lambda: self._generate(caption, duration, seed, lyrics)
+            )
         return await self.arbiter.run(
             GpuSlot.MUSIC,
-            lambda: self._generate(caption, duration, seed, lyrics),
+            lambda: self._generate(
+                caption,
+                duration,
+                seed,
+                lyrics,
+                use_yue2=use_yue2,
+                yue2_deadline=yue2_deadline,
+                comparison_dir=comparison_dir,
+            ),
         )
 
-    async def _generate(self, caption: str, duration: int, seed: int, lyrics: str | None) -> Path:
+    async def _generate(
+        self,
+        caption: str,
+        duration: int,
+        seed: int,
+        lyrics: str | None,
+        *,
+        use_yue2: bool = False,
+        yue2_deadline: float | None = None,
+        comparison_dir: Path | None = None,
+    ) -> Path:
         binary = self.config.acemusic_bin
         model_dir = self.config.acemusic_models_dir
         backend = self.config.acemusic_backend
         native = backend == "am_server" or (
             backend == "auto" and Path(binary).stem.lower() == "am-server"
         )
+        if comparison_dir is not None:
+            cache = self.data_dir / "cache"
+            comparison_dir = comparison_dir.absolute()
+            if (
+                not (native and use_yue2 and self.config.yue2_enabled and duration <= 360)
+                or comparison_dir.parent != cache
+                or comparison_dir.resolve() != comparison_dir
+                or comparison_dir.exists()
+            ):
+                raise ValueError(
+                    "Choose a new comparison directory in data/cache and enable native YuE2"
+                )
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
         env.pop("ACEMUSIC_HOST", None)
         if native:
@@ -304,7 +389,78 @@ class MusicWorker:
                         "output_format": "mp3",
                         "mp3_bitrate": self.config.acemusic_mp3_bitrate,
                     }
-                    await self._render_native(models, options, env, payload, output)
+                    want_codes = (
+                        use_yue2
+                        and self.config.yue2_enabled
+                        and duration <= 360
+                        and (yue2_deadline is None or monotonic() < yue2_deadline)
+                    )
+                    ace_started = monotonic()
+                    if want_codes:
+                        codes = await self._render_native(
+                            models,
+                            options,
+                            env,
+                            payload,
+                            output,
+                            want_codes=True,
+                            codes_deadline=yue2_deadline,
+                        )
+                    else:
+                        await self._render_native(models, options, env, payload, output)
+                        codes = None
+                    ace_output = output
+                    ace_elapsed = monotonic() - ace_started
+                    yue_elapsed = None
+                    remaining = None if yue2_deadline is None else yue2_deadline - monotonic()
+                    if codes and (remaining is None or remaining > 0):
+                        rendered = Path(staging) / "yue2.mp3"
+                        yue_started = monotonic()
+                        try:
+                            async with asyncio.timeout(remaining):
+                                await render_yue2(
+                                    self.config,
+                                    {
+                                        k: v
+                                        for k, v in os.environ.items()
+                                        if k.upper() not in {"DISCORD_TOKEN", "DLFM_MCP_AUTH_TOKEN"}
+                                    },
+                                    _unused_port(),
+                                    codes,
+                                    caption,
+                                    lyrics,
+                                    seed,
+                                    rendered,
+                                    transport=self.transport,
+                                )
+                            if (
+                                rendered.is_symlink()
+                                or not rendered.is_file()
+                                or not rendered.stat().st_size
+                            ):
+                                raise RuntimeError("YuE2 returned without a nonempty MP3")
+                        except (
+                            httpx.HTTPError,
+                            OSError,
+                            TimeoutError,
+                            ValueError,
+                            RuntimeError,
+                        ) as exc:
+                            _LOG.warning(
+                                "YuE2 failed; retaining ACE audio (%s)", type(exc).__name__
+                            )
+                        else:
+                            yue_elapsed = monotonic() - yue_started
+                            _LOG.info(
+                                "ACE-to-YuE2 seconds: ACE %.2f, YuE2 %.2f",
+                                ace_elapsed,
+                                yue_elapsed,
+                            )
+                            output = rendered
+                    if comparison_dir is not None:
+                        _save_comparison(
+                            comparison_dir, ace_output, output, ace_elapsed, yue_elapsed
+                        )
                 else:
                     args = [
                         binary,
@@ -341,7 +497,10 @@ class MusicWorker:
         env: dict[str, str],
         payload: dict,
         output: Path,
-    ) -> None:
+        *,
+        want_codes: bool = False,
+        codes_deadline: float | None = None,
+    ) -> str | None:
         port = _unused_port()
         args = [
             self.config.acemusic_bin,
@@ -367,7 +526,11 @@ class MusicWorker:
             async with asyncio.timeout(self.startup_timeout):
                 await _native_ready(client, server, models)
             async with asyncio.timeout(self.generation_timeout):
-                await _native_job(client, server, payload, output)
+                if not want_codes:
+                    return await _native_job(client, server, payload, output)
+                return await _native_job(
+                    client, server, payload, output, want_codes=True, codes_deadline=codes_deadline
+                )
 
     async def _render(self, args: list[str], env: dict[str, str], library: Path) -> None:
         # 'run' is a client, not a one-shot model process. '--staged' is a

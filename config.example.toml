@@ -32,6 +32,17 @@ acemusic_low_vram = true        # ACEMUSIC_LOW_VRAM=1
 acemusic_staged = true          # --staged (~4.2 GiB)
 tts_safety_margin_sec = 25.0
 
+# Optional ACE Flash → bundled YuE2 Studio renderer (native am-server path only).
+yue2_enabled = false
+yue2_prebake = false
+yue2_live = false          # Finished-track prefetch, not audio streaming
+# yue2_bin = "C:/Apps/YuE2 Studio/resources/yue2-cpp/yue-server.exe"
+# yue2_model_path = "D:/Models/YuE2/YuE2-3B-Q8_0.gguf"
+# yue2_vae_path = "D:/Models/YuE2/YuE2-Vae-F32.gguf"
+# yue2_device = "CUDA0"
+yue2_timeout_sec = 600
+yue2_live_reserve_sec = 25.0
+
 [llm]
 backend = "polystrata"          # "polystrata" | "llama_server"
 base_url = "http://127.0.0.1:8080/v1"

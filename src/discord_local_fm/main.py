@@ -57,6 +57,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--check-engines", action="store_true", help="Inspect engine paths only")
     parser.add_argument("--smoke", action="store_true", help="Generate one local test program")
+    parser.add_argument(
+        "--compare-music", action="store_true", help="Render a short ACE/YuE2 comparison locally"
+    )
     parser.add_argument("--discord", action="store_true", help="Enable the configured Discord bot")
     parser.add_argument(
         "--mcp", action="store_true", help="Enable the configured local MCP service"
@@ -169,7 +172,9 @@ async def _run_station(
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    check_count = sum((args.check, args.check_models, args.check_engines, args.smoke))
+    check_count = sum(
+        (args.check, args.check_models, args.check_engines, args.smoke, args.compare_music)
+    )
     if check_count > 1 or (check_count and (args.discord or args.mcp)):
         parser.error("Choose one check or smoke mode, without Discord/MCP")
     data_dir = args.data_dir or Path("data")
@@ -201,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
 
                     check_llm_model(reference)
                 else:
-                    check_model_reference(reference, directory=section == "gpu")
+                    check_model_reference(reference, directory=field == "acemusic_models_dir")
             except (OSError, ValueError):
                 print(f"{section}.{field}: 指定された場所を確認できません", file=sys.stderr)
                 invalid = True
@@ -209,12 +214,23 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{section}.{field}: 参照先あり")
         return 2 if invalid else 0
 
-    if args.check_engines or args.smoke or args.discord or args.mcp:
+    if args.check_engines or args.smoke or args.compare_music or args.discord or args.mcp:
         try:
             if args.check_engines:
                 from discord_local_fm.engines import resolve_engines
 
                 print(json.dumps(resolve_engines(cfg).report(), ensure_ascii=False, indent=2))
+            elif args.compare_music:
+                from discord_local_fm.music_compare import run_music_compare
+
+                try:
+                    report = asyncio.run(run_music_compare(cfg, data_dir))
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise CliError(
+                        "ACE/YuE2 比較に失敗。AUDIO_ENGINE_FOLLOWUP.md の設定を確認。"
+                    ) from exc
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+                return 0 if report.get("selected") == "yue2" else 2
             elif args.smoke:
                 from discord_local_fm.smoke import run_smoke
 

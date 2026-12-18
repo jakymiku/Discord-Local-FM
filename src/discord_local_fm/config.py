@@ -39,6 +39,15 @@ class GpuConfig(BaseModel):
     acemusic_low_vram: bool = True
     acemusic_staged: bool = True
     tts_safety_margin_sec: float = Field(default=25.0, ge=5.0)
+    yue2_enabled: bool = False
+    yue2_prebake: bool = False
+    yue2_live: bool = False
+    yue2_bin: Path | None = None
+    yue2_model_path: Path | None = None
+    yue2_vae_path: Path | None = None
+    yue2_device: str | None = None
+    yue2_timeout_sec: int = Field(default=600, ge=1, le=1800)
+    yue2_live_reserve_sec: float = Field(default=25.0, ge=5.0, le=300.0)
 
 
 class LlmConfig(BaseModel):
@@ -92,6 +101,8 @@ class AppConfig(BaseModel):
 
 MODEL_REFERENCE_FIELDS = (
     ("gpu", "acemusic_models_dir"),
+    ("gpu", "yue2_model_path"),
+    ("gpu", "yue2_vae_path"),
     ("llm", "model_path"),
     ("tts", "full_checkpoint_path"),
     ("tts", "turbo_checkpoint_path"),
@@ -127,7 +138,7 @@ def load_app_config(path: Path) -> AppConfig:
             batch["profile"] = "custom"
     config = AppConfig.model_validate(raw)
     # The same config works regardless of the process working directory.
-    for section, field in (*MODEL_REFERENCE_FIELDS, ("llm", "polystrata_dir")):
+    for section, field in (*MODEL_REFERENCE_FIELDS, ("gpu", "yue2_bin"), ("llm", "polystrata_dir")):
         owner = getattr(config, section)
         selected = getattr(owner, field)
         if selected is not None:
