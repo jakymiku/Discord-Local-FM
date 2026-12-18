@@ -15,7 +15,7 @@
   - 指定した曲調（`dubstep`・ロック等）の本来の BPM・エネルギー感を維持するよう英語キャプションを生成します。
 - **AI DJ トーク（PolyStrata / llama.cpp + Irodori-TTS v5）**
   - ローカルの現在日付・曜日・時刻・時間帯を把握し、時間帯に合った挨拶や時報コメント、天気の「今日・明日」言い換えを交えて自然な DJ トークを生成。
-  - `Irodori-TTS-v5-Small`（フル）と `Irodori-TTS-v5-Small-MF`（ターボ）を残り再生時間と実測 RTF で自動切替。`config/djs.toml` の `ref_wav_path` による実在クリーン参照音声にも対応。
+  - ライブ放送では既定で高速な **`Irodori-TTS-v5-Small-MF`（ターボ）** を使用し、設定（`tts.prefer_full = true`）では残り再生時間と実測 RTF に応じて `Irodori-TTS-v5-Small`（フル）と自動切替します。プリベイク時は常に 100% フルモデルを使用します。`config/djs.toml` の `ref_wav_path` による実在クリーン参照音声にも対応。
   - トーク中は BGM を `-13 dB` で一定ダッキングし、曲間のポンピングを防止します。
 - **約 2 分間の記事本文要約ニュース＆天気コーナー（任意 ON/OFF）**
   - 天気はデフォルトでわかりやすい **主要 5 都市（東京・大阪・名古屋・札幌・福岡）** を気象庁から取得。さらに `/radio news area:静岡` や TUI の `w` キーで、全 47 都道府県・主要都市をその場でオンデマンド取得できます。
@@ -105,7 +105,7 @@ Discord Developer Portal の **OAuth2 → URL Generator** で以下だけを選�
 | `/radio mail <message>` | VC 内全員 | DJ への匿名お便り送信 |
 | `/radio status` | VC 内全員 | モード・GPU・音量・リクエスト進捗＆再生目安・作り置き状況の確認 |
 | `/radio news [category] [area]` | 管理者 / ホスト | ニュース＆天気コーナー予約（`area:静岡` 等で 47 都道府県・主要都市をオンデマンド取得） |
-| `/radio mood <prompt> [now]` | 管理者 / ホスト | 曲調を変更（`now:true` で現在曲もスキップ） |
+| `/radio mood [prompt] [now] [reset]` | 管理者 / ホスト | 曲調を変更（`now:true` で現在曲もスキップ、`reset:true` または `prompt` 省略で初期設定へリセット） |
 | `/radio skip` | 管理者 / ホスト | 再生中の音声をスキップ |
 | `/radio batch <preset> ...` | 管理者 / ホスト | バッチ粒度変更（`responsive` / `balanced` / `low_load` / `custom`） |
 | `/radio prebake <minutes> ...` | 管理者 / ホスト | 指定分数分の番組を作り置き |
@@ -120,12 +120,12 @@ Discord Developer Portal の **OAuth2 → URL Generator** で以下だけを選�
 | `+` / `-` | 再生中の音量をリアルタイム上下（±10%） |
 | `n` | 再生中の音声を即スキップ |
 | `a` | 曲リクエストを追加 |
-| `m` | 曲調を変更 |
+| `m` | 曲調を変更（空欄で Enter すると初期設定にリセット） |
 | `f` / `k` | お気に入り保存（`data/favorites/`） / 過去曲一覧（お題・曲調付き）から即再生予約 |
 | `r` / `w` | ニュース＆主要5都市天気予約 / 地名指定天気の予約 |
 | `d` / `b` | DJ 切替 / バッチプリセット切替 |
 | `g` / `p` / `l` | ゲームモード切替 / 作り置き実行 / 保存済み番組の選択再生 |
-| `c` | 設定画面（接続サーバー・管理者・情報ON/OFF・天気地点数・ニュース件数・パート数・YuE2・自動退出・初期音量） |
+| `c` | 設定画面（接続サーバー・管理者・情報ON/OFF・天気地点数・ニュース件数・パート数・TTS 優先モード・曲調初期化・YuE2・自動退出・初期音量） |
 | `s` | 12 バンド FFT オーディオビジュアライザー表示切替 |
 | `q` | 安全に終了 |
 
@@ -154,7 +154,7 @@ uv run ruff check src tests
 ```
 
 - **Windows 11 実機検証済み環境**: Intel Core i7-13700K / 32 GB RAM / NVIDIA RTX 4070 Ti (12 GB VRAM) / Python 3.13
-- 実機確認済み項目: ACE Flash (`CUDA0`)・YuE2 (`Vulkan0`)・PolyStrata (`Qwen4-35B-A3B`)・Irodori-TTS v5 (`Full` + 実在クリーン参照音声)・2 分間記事本文要約ニュース＆天気コーナー・Discord VC 配信（DAVE E2EE `davey 0.1.7`）・Windows `WinMMOutput` スタンドアロン再生・自動セットアップ診断＆更新照会。
+- 実機確認済み項目: ACE Flash (`CUDA0`)・YuE2 (`Vulkan0`)・PolyStrata (`Qwen4-35B-A3B`)・Irodori-TTS v5 (`Turbo` / `Full` + 実在クリーン参照音声)・2 分間記事本文要約ニュース＆天気コーナー・Discord VC 配信（DAVE E2EE `davey 0.1.7`）・Windows `WinMMOutput` スタンドアロン再生・自動セットアップ診断＆更新照会。
 - 本番に使うトークン、`.env`、`config.toml`、`config/djs.toml`、生成音源、モデル重みは `.gitignore` で除外されており、Git へは含めません。
 
 ---
