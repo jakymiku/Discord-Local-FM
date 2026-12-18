@@ -1,11 +1,17 @@
 # Discord Local FM: Windows実機テストの引き継ぎ
 
-対象は `jakymiku/Discord-Local-FM`（非公開）の `main`。Windows 11、RTX 4070 Ti 12 GB、RAM 32 GBを想定。
+対象は `jakymiku/Discord-Local-FM` の `main`。Windows 11、RTX 4070 Ti 12 GB、RAM 32 GBを想定。
 この文書はAntigravityまたはCodexに渡すチェックリストです。実機で合格と書くのは、実測または生成物を確認してから。
 
-ここまでのクラウド確認は、仮のエンジン応答を使う生成テスト、合成音源のFFmpeg実行、
-Discordクライアントの模擬接続、MCPのstdio・ループバックHTTPです。Windows上での
-モデルの互換性、実生成の音質、VRAMの実測、Discord VCへの実送信、長時間運転はまだ未検証です。
+> **実機検証ステータス（2026-12-18 更新）**:
+> Windows 11 / RTX 4070 Ti (12 GB VRAM) / 32 GB RAM 実機にて、以下まで疎通・音声確認済みです。
+> - Native `am-server.exe` (`CUDA0`) + `yue-server.exe` (`Vulkan0` / 交互＋歌詞あり優先) + `PolyStrata` (`Qwen4-35B-A3B`) + `Irodori-TTS v5`（実在クリーン参照音声）の直列実行と VRAM 解放
+> - 約2分間の記事本文要約ニュース＆主要5都市（東京・大阪・名古屋・札幌・福岡）＋地名オンデマンド天気コーナー
+> - Discord VC 実配信（DAVE E2EE 互換のため `davey>=0.1.6,<0.2.0` 固定、`/radio volume`・`/radio save`・無人VC自動退出・ホスト管理者ID対応）
+> - Windows `winmm.dll` によるスタンドアロン PC スピーカー再生（`--standalone`）および開局ランチャー（`--launcher` / `scripts/start_radio.bat`）・自動セットアップ（`--setup` / `--update`）
+> - 自動テスト 403 passed / Ruff 全パス
+
+以下は新規環境・クリーン再検証時に使うチェックリスト原本です。
 
 音楽・読み上げ改善の調査と次の実機比較は [AUDIO_ENGINE_FOLLOWUP.md](AUDIO_ENGINE_FOLLOWUP.md) を参照。
 

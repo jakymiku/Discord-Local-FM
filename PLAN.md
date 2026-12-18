@@ -14,13 +14,14 @@
 | **プロジェクト名 / CLI** | **Discord Local FM**（`discord-local-fm` / パッケージ：`discord_local_fm` / CLI：`dlfm`） |
 | **言語・パッケージ管理** | Python 3.12+（`uv` で統一管理。ComfyUIは非導入） |
 | **ベースOSS** | `old-pgmrs-will/AceRadio`（`acemusic` CLI連続生成・連番管理および Textual TUI 設計を参考） |
-| **LLM推論基盤** | PolyStrata / Strata 系（OpenAI互換 `/v1` API。`llama-server` 互換フォールバック可） |
-| **使用LLMモデル** | `Qwen4-35B-A3B-Enpitsu-JA-v2.1` |
-| **TTSエンジン** | `Aratako/Irodori-TTS-v5-Small`（フル）＋ `Aratako/Irodori-TTS-v5-Small-MF`（ターボ）の自動切替 |
-| **現実情報取得** | `curl`（気象庁JSON / RSS）＋ `RustXNG`（検索・本文抽出）＋ `Lightpanda`（JS描画ページ） |
+| **音楽生成エンジン** | `ACE Music v1 Flash`（`am-server` / CLI）＋ 任意で `YuE2`（`yue-server` / Vulkan 等。交互＋歌詞あり優先、スペック別時間予算チューニング対応） |
+| **LLM推論基盤** | PolyStrata / `llama-server`（OpenAI互換 `/v1` API。PCスペック別推奨＋自動セットアップ選択可） |
+| **使用LLMモデル** | `Qwen4-35B-A3B-Enpitsu-JA-v2.1` 等（現在の日付・曜日・時刻・時間帯を自動供給） |
+| **TTSエンジン** | `Aratako/Irodori-TTS-v5-Small`（フル）＋ `Aratako/Irodori-TTS-v5-Small-MF`（ターボ）の自動切替（実在クリーン参照音声 `ref_wav_path` 対応） |
+| **現実情報取得（任意ON/OFF）** | 気象庁JSON（主要5都市：東京・大阪・名古屋・札幌・福岡＋47都道府県オンデマンド地名取得）＋ RSS/記事本文要約（約2分3パートコーナー）＋ 任意で `RustXNG` / `Lightpanda` |
 | **負荷・応答チューニング** | 1バッチあたりの生成曲数（`tracks_per_batch`）とアナウンス数（`announcements_per_batch`）をプリセット／数値で調整可 |
-| **動作モード** | **リアルタイム生成モード**（デフォルト）＋ **プリベイク＆ゲームモード**（指定時間分を一括生成し、再生中はGPU使用率0%） |
-| **操作インターフェース** | **矢印キー操作のTUI（Textual・デフォルト、`--headless` 切替可）** ＋ Discordスラッシュコマンド ＋ **MCPサーバー（stdio / Streamable HTTP）** |
+| **動作モード** | **Discord VC 配信モード**（`--discord`、DAVE E2EE / 無人VC自動退出 / ホスト管理者ID / サーバー切替）＋ **スタンドアロン PC スピーカー再生モード**（`--standalone`、Windows `winmm.dll`、Discord不要）＋ **プリベイク＆ゲームモード**（GPU 0%） |
+| **操作インターフェース** | **開局ランチャー＆ライブ TUI**（Textual・矢印キー操作・12バンド FFT ビジュアライザー・`--launcher` / `--setup` / `--update` / `--headless`）＋ Discordスラッシュコマンド（`/radio volume` / `/radio save` / `/radio news area:...` 等）＋ **MCPサーバー（stdio / Streamable HTTP）** |
 | **Discord運用スコープ** | 単一サーバー・単一VC専用（OSS公開時も1インスタンス1局前提のシンプル設計） |
 | **ターゲット実機環境** | Windows 11 x64 / Intel Core i7-13700K / 32 GB RAM / NVIDIA RTX 4070 Ti（12 GB VRAM） |
 | **開発体制** | Antigravity（**Neon**：設計・指示出し・レビュー / **Astra**：統合・Windows実機検証）＋ **Codex**（独立モジュール・テスト並列実装） |
@@ -86,28 +87,38 @@ discord-local-fm/
 ├── config/
 │   └── djs.toml                # DJプリセット3人分＋カスタムDJ定義（ペルソナ・口調・voice_caption）
 ├── data/
-│   ├── tracks/                 # acemusic 生成曲（0001-s<seed>.mp3 等）
-│   ├── lyrics/                 # リクエスト曲の歌詞テキスト（--lyrics-file 渡し用）
+│   ├── tracks/                 # 生成曲（0001-s<seed>.mp3 等）
+│   ├── favorites/              # /radio save および TUI の f キーで保存したお気に入り曲
+│   ├── lyrics/                 # リクエスト曲の歌詞テキスト
 │   ├── voices/                 # Irodori-TTS 生成済みDJトーク音声
-│   ├── refs/                   # 各DJの基準リファレンス音声（ref_<dj_id>.wav）
+│   ├── refs/                   # 各DJの基準リファレンス音声（ref_<dj_id>.wav 等）
 │   ├── shows/                  # プリベイク済み番組マニフェスト（show_YYYYMMDD_HHMM.json）
 │   └── cache/                  # 取得済み天気・交通・ニュースのJSONキャッシュ＆読み上げ履歴
+├── scripts/
+│   ├── start_radio.bat         # Windows ワンクリック開局ランチャー
+│   └── start_radio.ps1         # PowerShell 開局ランチャー起動スクリプト
 ├── src/
 │   └── discord_local_fm/
-│       ├── main.py             # エントリポイント（TUIデフォルト起動 / --headless 切替）
-│       ├── config.py           # TOMLローダー・バリデーション
+│       ├── main.py             # エントリポイント（--launcher / --standalone / --discord / --setup / --update / --headless）
+│       ├── config.py           # TOMLローダー・バリデーション・アトミック永続保存
+│       ├── engines.py          # ローカルエンジン検証・アクティベーション
+│       ├── setup_manager.py    # PCスペック自動診断・推奨モデル算出・安全DL・バージョン更新管理
 │       ├── core/
-│       │   ├── controller.py   # TUI / Discord / MCP 共通のファサード（イベント購読・状態操作）
-│       │   ├── gpu_arbiter.py  # Strata ⇄ GPUワーカー交互実行・排他ロック・ゲームモード停止（ComfyImaGen流用）
-│       │   ├── music_worker.py # AceRadio抽出の acemusic 生成ワーカー（歌詞3モード対応）
-│       │   ├── llm_client.py   # PolyStrata (/v1) クライアント・DJ台本・英語caption・おまかせ歌詞生成
+│       │   ├── controller.py   # TUI / Discord / Standalone / MCP 共通のファサード
+│       │   ├── gpu_arbiter.py  # GPU排他ロック・ゲームモード完全遮断
+│       │   ├── music_worker.py # ACE Music (am-server/CLI) + YuE2 (yue-server) 生成ワーカー
+│       │   ├── llm_client.py   # PolyStrata/llama-server (/v1) クライアント・日時認識・2分ニュース要約・歌詞生成
 │       │   ├── tts_engine.py   # Irodori-TTS フル／ターボ自動切替・ref.wav生成・RTF計測
-│       │   ├── intel_fetcher.py# curl + RustXNG + Lightpanda 3段定期フェッチャー
-│       │   ├── prebaker.py     # 指定分数分の番組パック一括生成（LLM一括 → 曲一括 → フルTTS一括）
+│       │   ├── intel_fetcher.py# 気象庁主要5都市/47都道府県オンデマンド＋RSS本文取得＋RustXNG/Lightpanda
+│       │   ├── bulletin.py     # コーナー項目選定＆短縮速報フォールバック
+│       │   ├── prebaker.py     # 指定分数分の番組パック一括生成
 │       │   ├── scheduler.py    # 番組編成（バッチ粒度・リクエスト優先・ニュース枠・ゲームモード再生）
-│       │   └── mixer.py        # ffmpeg によるBGMダッキング・ジングル合成・PCM出力
+│       │   ├── spectrum.py     # 12バンド FFT オーディオビジュアライザー
+│       │   ├── local_player.py # スタンドアロン PC スピーカー再生（Windows winmm.dll / POSIX）
+│       │   └── mixer.py        # ffmpeg 定常BGMダッキング・リアルタイムPCM音量スケーリング
 │       ├── tui/
-│       │   └── app.py          # Textual製 矢印キー操作CLI（ステータス・キュー・DJ・モード・バッチ切替）
+│       │   ├── app.py          # Textual製 ランチャー・ライブTUI・設定/サーバー/管理者モーダル
+│       │   └── setup_ui.py     # 矢印キー操作の自動セットアップ＆更新ウィザード画面
 │       ├── bot/
 │       │   ├── discord_radio.py# discord.py ボイスクライアント＆再生ループ
 │       │   ├── commands.py     # スラッシュコマンド定義（/radio ...）
