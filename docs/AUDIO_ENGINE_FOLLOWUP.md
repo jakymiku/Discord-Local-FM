@@ -4,6 +4,12 @@
 
 > 作業を頼まれたら最新の main とローカル差分を先に確認。ComfyUIは追加せず、既存のYuE2 Studioのエンジンとモデルを元の場所から使う方針で、下記の短い比較を試す。既存設定・モデル・通常放送を維持し、自動ダウンロードやDiscord VCへの送信はしない。
 
+### 先にStudioの既存インストールを確認
+
+YuE2 Studioに [Serveurperso · acemusic.cpp のFlashプロファイル](https://github.com/timoncool/YuE2-Studio/blob/main/guides/en/models-and-runtimes.md#ace-music-v1-flash) も入れてあるなら、YuE2側だけでなくACE側の `am-server.exe` とLM・DiT・decoder用GGUFも、そのまま参照できる候補。HOT-Stepやaudio.cppのFlashプロファイルはこの経路とは別。Studioが[配布したネイティブ版](https://github.com/timoncool/YuE2-Studio/releases/tag/music-runtime-8f5717dc)の[ソース](https://github.com/ServeurpersoCom/acemusic.cpp/blob/8f5717dcf6bf5ed5412c89505e5933802a1e57da/tools/am-server.cpp#L634-L643)では、生成した音楽コードを再生成用JSONに含めている。
+
+現行DLFMの `acemusic_models_dir` は、同じディレクトリに各役割のGGUFが1つずつある構成。別々の場所にある、または同じ役割の量子化版が複数ある場合は、重みをコピー・移動せず、不足しているのが設定だけかを切り分ける。必要なら役割ごとのパス指定を追加する。最初の比較はYuE2の基本構成で行い、Studioで普段聴いている音と差がある場合は、使用モデル・VAEに加えてLoRAやdecoder companionの有無も確認する。
+
 ## 実機で試す入口
 
 1. `config.example.toml` を見ながら既存の `config.toml` に、ネイティブ `am-server` の設定と
