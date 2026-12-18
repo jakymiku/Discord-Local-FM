@@ -11,7 +11,13 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal
 
-from discord_local_fm.config import AppConfig, GuildEntry, IntelConfig, recommended_yue2_reserve_sec
+from discord_local_fm.config import (
+    AppConfig,
+    DiscordConfig,
+    GuildEntry,
+    IntelConfig,
+    recommended_yue2_reserve_sec,
+)
 from discord_local_fm.core import catalog
 from discord_local_fm.core.gpu_arbiter import GpuArbiter
 from discord_local_fm.core.intel_fetcher import resolve_weather_area
@@ -462,6 +468,9 @@ class RadioController:
         if now:
             self.skip_track()
         return mood
+
+    def reset_mood(self, *, now: bool = False) -> str:
+        return self.set_mood(DiscordConfig().default_mood, now=now)
 
     def add_dj(self, dj: DJPersona) -> DJPersona:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", dj.dj_id):

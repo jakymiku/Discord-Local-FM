@@ -187,9 +187,26 @@ class RadioCommands(app_commands.Group, name="radio", description="ローカルF
             await reply(interaction, "\n".join(lines))
 
     @app_commands.command(description="これから生成する曲の曲調を変更")
-    @app_commands.describe(prompt="新しい曲調", now="現在の音声もスキップ")
-    async def mood(self, interaction: discord.Interaction, prompt: Mood, now: bool = False) -> None:
-        if await self.bot.allowed(interaction):
+    @app_commands.describe(
+        prompt="新しい曲調（省略すると初期設定に戻す）",
+        now="現在の音声もスキップ",
+        reset="曲調を初期設定に戻す",
+    )
+    async def mood(
+        self,
+        interaction: discord.Interaction,
+        prompt: Mood | None = None,
+        now: bool = False,
+        reset: bool = False,
+    ) -> None:
+        if not await self.bot.allowed(interaction):
+            return
+        if reset and prompt is not None:
+            await reply(interaction, "reset と prompt はどちらか一方を指定してください。")
+        elif prompt is None:
+            self.bot.controller.reset_mood(now=now)
+            await reply(interaction, "曲調を初期設定に戻しました。")
+        else:
             self.bot.controller.set_mood(text(prompt, 400), now=now)
             await reply(interaction, "次の生成から曲調を変更します。")
 

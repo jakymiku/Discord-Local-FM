@@ -10,7 +10,7 @@ import discord
 import pytest
 
 from discord_local_fm.bot import create_bot, discord_radio
-from discord_local_fm.config import AppConfig
+from discord_local_fm.config import AppConfig, DiscordConfig
 from discord_local_fm.core.controller import RadioController
 from discord_local_fm.core.models import BatchProfile, LyricsMode, RadioMode, ShowSegment
 from discord_local_fm.core.scheduler import Scheduler
@@ -238,6 +238,34 @@ async def test_requests_multiline_lyrics_and_private_listing(station):
         assert "空を見よう" not in response and "@everyone" not in response
     with pytest.raises(ValueError):
         await invoke(s.bot, "queue", s.listener(), mood="a\x00b")
+
+
+@pytest.mark.parametrize("kwargs", [{"reset": True, "now": True}, {}])
+async def test_mood_reset(station, kwargs):
+    s = station
+    await invoke(s.bot, "join", s.admin())
+    s.ctrl.set_mood("jazz")
+    changed, skip = Mock(), Mock(return_value=True)
+    s.ctrl.set_mood_handler(changed)
+    s.ctrl.set_skip_handler(skip)
+    result = await invoke(s.bot, "mood", s.admin(), **kwargs)
+    assert result == "曲調を初期設定に戻しました。"
+    expected = DiscordConfig().default_mood
+    assert s.ctrl.state.current_mood == s.ctrl.config.discord.default_mood == expected
+    changed.assert_called_once_with()
+    assert skip.call_count == int(kwargs.get("now", False))
+
+
+async def test_mood_reset_rejects_prompt(station):
+    s = station
+    await invoke(s.bot, "join", s.admin())
+    s.ctrl.set_mood("jazz")
+    skip = Mock()
+    s.ctrl.set_skip_handler(skip)
+    result = await invoke(s.bot, "mood", s.admin(), prompt="rock", reset=True, now=True)
+    assert result == "reset と prompt はどちらか一方を指定してください。"
+    assert s.ctrl.state.current_mood == s.ctrl.config.discord.default_mood == "jazz"
+    skip.assert_not_called()
 
 
 async def test_admin_modal_permission_recheck_dj_and_station_controls(station):

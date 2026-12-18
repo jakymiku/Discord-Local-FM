@@ -219,13 +219,43 @@ async def test_tts_toggle_persists(controller, tmp_path):
     path = tmp_path / "config.toml"
     app = RadioApp(controller, config_path=path, live=True)
     async with app.run_test() as pilot:
-        await pilot.press("c", "end")
-        assert "Turbo (高速)" in app.screen.options()[-1][1]
+        await pilot.press("c", "end", "up")
+        assert app.screen.options()[12][0] == "tts"
+        assert "Turbo (高速)" in dict(app.screen.options())["tts"]
         await pilot.press("enter")
         assert load_app_config(path).tts.prefer_full
-        assert "Full (高品位)" in app.screen.options()[-1][1]
-        await pilot.press("end", "enter")
+        assert "Full (高品位)" in dict(app.screen.options())["tts"]
+        await pilot.press("end", "up", "enter")
         assert not load_app_config(path).tts.prefer_full
+
+
+@pytest.mark.parametrize("key", ["m", "c"])
+async def test_reset_mood_and_save(controller, tmp_path, key):
+    from discord_local_fm.config import DiscordConfig, load_app_config, save_app_config
+
+    path = tmp_path / "config.toml"
+    controller.set_mood("夜のジャズ")
+    save_app_config(controller.config, path)
+    app = RadioApp(controller, live=True, config_path=path)
+    async with app.run_test() as pilot:
+        dashboard = app.screen
+        await pilot.press(key)
+        if key == "m":
+            hint = app.screen.query_one("#hint", Static)
+            assert "空欄でEnter＝初期設定に戻す" in str(hint.render())
+            app.screen.query_one(Input).value = ""
+        else:
+            menu = app.screen.query_one(OptionList)
+            last = menu.get_option_at_index(menu.option_count - 1)
+            assert last.id == "reset_mood"
+            assert str(last.prompt) == "曲調を初期設定に戻す"
+            await pilot.press("end")
+        await pilot.press("enter")
+        if key == "m":
+            assert app.screen is dashboard
+        expected = DiscordConfig().default_mood
+        assert controller.state.current_mood == controller.config.discord.default_mood == expected
+        assert load_app_config(path).discord.default_mood == expected
 
 
 async def test_standalone_keys(controller, tmp_path):

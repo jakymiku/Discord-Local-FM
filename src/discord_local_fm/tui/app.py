@@ -81,7 +81,12 @@ class StationInput(ModalScreen[None]):
         with Vertical():
             yield Static("地名指定天気（例：静岡・那覇・札幌）" if self.weather else "曲調を変更")
             yield Input(value="" if self.weather else self.controller.state.current_mood)
-            yield Static("Enter 決定    Esc キャンセル", id="hint", markup=False)
+            hint = (
+                "Enter 決定    Esc キャンセル"
+                if self.weather
+                else "Enter 決定    空欄でEnter＝初期設定に戻す    Esc キャンセル"
+            )
+            yield Static(hint, id="hint", markup=False)
 
     @on(Input.Submitted)
     def submit(self, event: Input.Submitted) -> None:
@@ -93,7 +98,11 @@ class StationInput(ModalScreen[None]):
                 queued = self.controller.trigger_news(area=value)
                 message = f"{value}の天気を予約しました。" if queued else "ニュース取得は無効です。"
             else:
-                message = f"曲調を「{self.controller.set_mood(value)}」に変更しました。"
+                if value:
+                    message = f"曲調を「{self.controller.set_mood(value)}」に変更しました。"
+                else:
+                    self.controller.reset_mood()
+                    message = "曲調を初期設定に戻しました。"
                 if self.config_path is not None:
                     try:
                         save_app_config(self.controller.config, self.config_path)
@@ -760,6 +769,7 @@ class SettingsDialog(ConfigDialog):
             ("news", f"ニュース件数  {cfg.intel.corner_max_news} 件"),
             ("parts", f"コーナー長さ  {self._parts[cfg.intel.corner_target_parts]}"),
             ("tts", f"TTS 優先モード  {tts_mode}"),
+            ("reset_mood", "曲調を初期設定に戻す"),
         ]
 
     @on(OptionList.OptionSelected)
@@ -774,6 +784,8 @@ class SettingsDialog(ConfigDialog):
             ctrl.set_intel_enabled(not ctrl.config.intel.enabled)
         elif key == "tts":
             ctrl.set_tts_prefer_full(not ctrl.config.tts.prefer_full)
+        elif key == "reset_mood":
+            ctrl.reset_mood()
         elif key == "live":
             ctrl.set_yue2_live(not ctrl.config.gpu.yue2_live)
         else:
