@@ -66,6 +66,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--mcp", action="store_true", help="Enable the configured local MCP service"
     )
     parser.add_argument("--data-dir", type=Path, help="Output directory (default: data)")
+    parser.add_argument(
+        "--setup", action="store_true", help="自動セットアップ (--headless で診断JSON)"
+    )
+    parser.add_argument("--update", action="store_true", help="更新確認")
+    parser.add_argument("--apply", action="store_true", help="更新を適用")
     return parser
 
 
@@ -192,12 +197,42 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     check_count = sum(
-        (args.check, args.check_models, args.check_engines, args.smoke, args.compare_music)
+        (
+            args.check,
+            args.check_models,
+            args.check_engines,
+            args.smoke,
+            args.compare_music,
+            args.setup,
+            args.update,
+        )
     )
     if args.launcher and (check_count or args.headless):
-        parser.error('Launcher requires interactive mode without checks')
+        parser.error("Launcher requires interactive mode without checks")
     if check_count > 1 or (check_count and (args.discord or args.mcp)):
         parser.error("Choose one check or smoke mode, without Discord/MCP")
+    if args.apply and not args.update:
+        parser.error("--apply requires --update")
+    if args.setup and args.headless:
+        from discord_local_fm.setup_manager import (
+            probe_hardware,
+            recommend_llm_options,
+            recommend_profile,
+        )
+
+        spec = probe_hardware()
+        print(
+            json.dumps(
+                {
+                    "hardware": spec.model_dump(),
+                    "profile": recommend_profile(spec).model_dump(),
+                    "llm_options": [v.model_dump() for v in recommend_llm_options(spec)],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
     data_dir = args.data_dir or Path("data")
     cfg_path = args.config or _local_or_example(Path("config.toml"), Path("config.example.toml"))
     djs_path = args.djs or _local_or_example(
@@ -205,6 +240,20 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
+        if args.setup or args.update:
+            cfg = load_app_config(cfg_path) if cfg_path.exists() else AppConfig()
+            ctrl = RadioController(cfg, {})
+            path = args.config or Path("config.toml")
+            if args.update:
+                return (
+                    0
+                    if asyncio.run(ctrl.run_setup(path, action="update" if args.apply else "check"))
+                    else 2
+                )
+            from discord_local_fm.tui.setup_ui import SetupWizardApp
+
+            SetupWizardApp(ctrl, path).run()
+            return 0
         cfg = load_app_config(cfg_path)
         djs = load_dj_personas(djs_path)
         if not djs:

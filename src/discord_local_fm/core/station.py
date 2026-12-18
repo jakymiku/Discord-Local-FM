@@ -58,9 +58,7 @@ class LiveScheduler(Scheduler):
         self.news_category = category
         super().request_news()
 
-    def remember(
-        self, path: Path, seconds: float, bulletin: tuple[IntelItem, ...] = ()
-    ) -> None:
+    def remember(self, path: Path, seconds: float, bulletin: tuple[IntelItem, ...] = ()) -> None:
         # Bounded even when an output is skipped or superseded by a bulletin.
         self._durations[path] = seconds
         if bulletin:
@@ -245,9 +243,9 @@ class Station:
         self.scheduler.remember(path, speech.duration_sec, bulletin)
         return ShowSegment(
             kind="news" if bulletin else "announcement",
-            title="ニュース・天気・交通" if len(bulletin) > 1 else (
-                clean_text(bulletin[0].title, 100) if bulletin else dj.name
-            ),
+            title="ニュース・天気・交通"
+            if len(bulletin) > 1
+            else (clean_text(bulletin[0].title, 100) if bulletin else dj.name),
             audio_path=path,
             bgm_path=bed,
             tts_engine=speech.mode,
@@ -285,7 +283,9 @@ class Station:
         queue = self.controller.mail_queue
         mails = queue[: settings.announcements_per_batch]
         plan = await self._session.run(
-            lambda client: client.generate_batch(dj, settings, mood, mails=mails)
+            lambda client: client.generate_batch(
+                dj, settings, mood, mails=mails, intel=[], now=datetime.now().astimezone()
+            )
         )
         tracks = []
         for song in plan.tracks:
@@ -326,7 +326,8 @@ class Station:
             fetched = await self.runtime.intel.fetch()
             self._live()
             items = [
-                item for item in fetched
+                item
+                for item in fetched
                 if item.source_hash not in self.scheduler.on_air_hashes
                 and (area is None or item.category == category)
             ]

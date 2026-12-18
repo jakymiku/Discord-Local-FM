@@ -31,6 +31,32 @@ uv run ruff check src tests
 `--headless` だけなら設定確認のみ。サービスを明示した場合は画面を出さずに動きます。
 本番に使うトークン、`.env`、個人の音源や設定はコミットしないでください。
 
+## 自動セットアップ・更新
+
+```powershell
+uv run dlfm --setup --headless  # PC の診断と推奨設定を JSON で表示
+uv run dlfm --setup             # ↑↓ と Enter で選択、Esc で戻る
+uv run dlfm --update            # 配布元にバージョンを問い合わせる
+uv run dlfm --update --apply    # update_available の管理対象を更新
+```
+
+開局メニュー（`--launcher`）からも利用できます。設定保存だけなら通信は発生しません。
+Discord 設定は省略でき、入力したトークンだけを設定ファイル隣の `.env` に保存します。
+ニュース・天気・交通は放送画面の `c` から再設定できます。OFF 中も日時は台本に渡ります。
+
+不足分の取得にはウィザードのダウンロードを選びます。YuE2 は選択時だけ対象になります。
+設定ファイルと同じ階層の `engines/` と `models/` に新規配置し、`data/setup_manifest.json`
+に導入記録を保存します。更新前のファイルも残るため、空き容量に注意してください。
+既存資産のバージョンが不明な場合や配布元に接続できない場合は `unknown` と表示されます。
+許可外の CDN への転送や対応する Windows ZIP のない配布は取得できません。
+その場合は既存の展開先を設定に指定してください。
+
+Irodori のソース取得には Git が必要です。Python 依存環境、CUDA DLL、PolyStrata の
+terminal・venv・モデル用 pack は自動構築しません。導入後は `--check-engines` と
+`--check-models` で参照先を確認してください。ACE と YuE2 の実測には
+[am-server と yue-server](docs/AUDIO_ENGINE_FOLLOWUP.md) が必要です。
+30 秒の比較生成に成功すると、選択した曲尺に換算した時間予算を保存します。
+
 ## この段階で確認できること
 
 - ローカル操作画面：曲のリクエスト登録、DJ・バッチ設定・ゲームモードの切り替え。設定変更とキューは終了時に消えます。

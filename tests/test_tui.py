@@ -128,7 +128,7 @@ async def test_saved_show_picker_and_duration(controller):
 async def test_spectrum_toggle(controller):
     app = RadioApp(controller, live=True, spectrum=lambda: "▁▃▆")
     async with app.run_test() as pilot:
-        await pilot.pause(.2)
+        await pilot.pause(0.2)
         spectrum = app.query_one("#spectrum", Static)
         assert "▁▃▆" in str(spectrum.render())
         await pilot.press("s")
@@ -180,3 +180,18 @@ async def test_launcher_navigation(controller, tmp_path):
         assert controller.config.discord.guild_id == 42
         await pilot.press("up", "enter")
     assert app.return_value is True
+
+
+async def test_setup_wizard(controller, tmp_path, monkeypatch):
+    from discord_local_fm.config import load_app_config
+    from discord_local_fm.tui import setup_ui
+
+    hw = setup_ui.probe_hardware(nvidia_smi_output="RTX,12288", ram_mib=32768)
+    monkeypatch.setattr(setup_ui, "probe_hardware", lambda: hw)
+    path = tmp_path / "config.toml"
+    app = setup_ui.SetupWizardApp(controller, path)
+    async with app.run_test() as pilot:
+        await pilot.press("down", "enter", "down", "enter", "down", "enter", "enter", "enter")
+    cfg = load_app_config(path)
+    assert not cfg.gpu.yue2_enabled and not cfg.intel.enabled
+    assert cfg.llm.backend == "llama_server" and "8B" in cfg.llm.model

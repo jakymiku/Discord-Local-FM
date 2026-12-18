@@ -167,6 +167,9 @@ async def test_live_batch_then_music_only_and_mail(rig):
     assert ready[4].bgm_path == ready[5].audio_path
     assert rig.events == ["llm"] + ["music"] * 4 + ["ref", "tts", "tts"]
     assert all(song[1] == 95 for song in rig.songs)
+    kwargs = rig.runtime.llm.generate_batch.await_args.kwargs
+    assert not rig.radio.config.intel.enabled
+    assert kwargs["intel"] == [] and kwargs["now"].tzinfo is not None
     assert rig.runtime.llm.generate_batch.await_args.kwargs["mails"] == [mail]
     assert rig.radio.get_status().queued_mails == 0
     rig.radio.send_mail(mail)

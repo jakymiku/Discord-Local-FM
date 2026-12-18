@@ -84,6 +84,81 @@ class RadioController:
 
         self.idle_timeout_changed: Callable[[], None] | None = None
 
+    def setup_manager(self, path: Path, plan=None):
+        from discord_local_fm.setup_manager import SetupManager, current_plan
+
+        return SetupManager(path.parent, config=self.config, plan=plan or current_plan(self.config))
+
+    async def run_setup(
+        self, path: Path, *, plan=None, action="save", token="", log=print, progress=None
+    ):
+        from discord_local_fm.config import save_app_config
+        from discord_local_fm.setup_manager import (
+            _safe,
+            _set_paths,
+            calibrate_music_tuning,
+            save_discord_token,
+        )
+
+        manager = self.setup_manager(path, plan)
+        cfg = manager.configure() if plan else self.config.model_copy(deep=True)
+        failed = False
+        if action in ("check", "update", "install"):
+            updates = await manager.check_updates()
+            for info in updates:
+                cid = info.component_id
+                log(
+                    f"{cid}  {info.status}  {info.installed_version or '-'}"
+                    f" → {info.latest_version or '-'}"
+                )
+                if action == "check" or (action == "update" and info.status != "update_available"):
+                    continue
+                try:
+                    result = await manager.install_or_update(
+                        cid, choice=manager.plan, progress=progress
+                    )
+                    _set_paths(cfg, result.paths)
+                    log(f"{cid}  完了")
+                except Exception as exc:
+                    failed = True
+                    reason = type(exc).__name__
+                    if isinstance(exc, ValueError) and str(exc) in {
+                        "許可外の配布先",
+                        "Windows ZIP unavailable",
+                        "missing executable",
+                        "Git required for Irodori source",
+                        "incomplete download",
+                        "unsafe ZIP entry",
+                    }:
+                        reason = str(exc)
+                    log(f"{cid}  導入失敗 ({reason})")
+            if action == "check" or (action == "update" and cfg == self.config):
+                return not failed
+        if action == "benchmark":
+            from discord_local_fm.music_compare import run_music_compare
+
+            if self.gpu.gamemode_enabled:
+                raise ValueError("game mode")
+            report = await run_music_compare(cfg, path.parent / "data", arbiter=self.gpu)
+            if report.get("selected") != "yue2" or not report.get("yue2_seconds"):
+                raise ValueError("YuE2 render unavailable")
+            tuned = calibrate_music_tuning(
+                report["ace_seconds"],
+                report["yue2_seconds"],
+                report.get("sample_duration_sec", 30),
+                track_duration_sec=cfg.discord.default_track_duration,
+            )
+            tuned.yue2_policy = manager.plan.tuning.yue2_policy
+            manager.plan.tuning = tuned
+            cfg = manager.configure()
+        _safe(path)
+        if token:
+            save_discord_token(path.parent / ".env", token)
+        save_app_config(cfg, path)
+        for section in type(cfg).model_fields:
+            setattr(self.config, section, getattr(cfg, section))
+        return not failed
+
     def set_idle_disconnect(self, seconds: int) -> int:
         if type(seconds) is not int or not 0 <= seconds <= 3600:
             raise ValueError("Invalid idle timeout")
@@ -109,7 +184,8 @@ class RadioController:
     def apply_yue2_reserve(self) -> float:
         gpu = self.config.gpu
         gpu.yue2_live_reserve_sec = recommended_yue2_reserve_sec(
-            gpu.ace_estimated_sec_per_min, gpu.yue2_estimated_sec_per_min,
+            gpu.ace_estimated_sec_per_min,
+            gpu.yue2_estimated_sec_per_min,
             self.config.discord.default_track_duration,
         )
         return gpu.yue2_live_reserve_sec
@@ -181,8 +257,10 @@ class RadioController:
         audio_path, title = self._played_tracks[back]
         source = resolve_audio_path(audio_path, data_dir=data_dir)
         root = data_dir.resolve()
-        if data_dir.is_symlink() or data_dir.is_junction() or not source.is_relative_to(
-            root / "tracks"
+        if (
+            data_dir.is_symlink()
+            or data_dir.is_junction()
+            or not source.is_relative_to(root / "tracks")
         ):
             raise ValueError("保存できるのはtracks内の曲のみです")
         info = source.stat()

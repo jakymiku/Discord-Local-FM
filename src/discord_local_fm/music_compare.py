@@ -14,7 +14,9 @@ from discord_local_fm.core.yue2_engine import _paths
 from discord_local_fm.engines import resolve_engines
 
 
-async def run_music_compare(config: AppConfig, data_dir: Path) -> dict:
+async def run_music_compare(
+    config: AppConfig, data_dir: Path, *, arbiter: GpuArbiter | None = None
+) -> dict:
     cfg = config.model_copy(deep=True)
     gpu = cfg.gpu
     if not gpu.yue2_enabled:
@@ -35,7 +37,7 @@ async def run_music_compare(config: AppConfig, data_dir: Path) -> dict:
     run_dir = Path(mkdtemp(prefix="music-ab-", dir=cache))
     comparison = run_dir / "cache" / "comparison"
     comparison.parent.mkdir(mode=0o700)
-    worker = MusicWorker(gpu, GpuArbiter(RadioState()), data_dir=run_dir)
+    worker = MusicWorker(gpu, arbiter or GpuArbiter(RadioState()), data_dir=run_dir)
     request = TrackRequest(
         request_id="music-comparison",
         mood="深夜のラジオ",
@@ -50,4 +52,8 @@ async def run_music_compare(config: AppConfig, data_dir: Path) -> dict:
         comparison_dir=comparison,
     )
     report = json.loads((comparison / "timings.json").read_text(encoding="utf-8"))
-    return {**report, "directory": comparison.relative_to(data_dir).as_posix()}
+    return {
+        **report,
+        "sample_duration_sec": request.duration_sec,
+        "directory": comparison.relative_to(data_dir).as_posix(),
+    }

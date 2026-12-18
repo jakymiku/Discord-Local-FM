@@ -182,6 +182,7 @@ def resolve_engines(config: AppConfig, *, environ: Mapping[str, str] | None = No
     bundled_llm = not polystrata and env.get("DLFM_LLM_EXTERNAL_CPU") != "1"
     choices: dict[str, tuple[str, bool]] = {}
     configured = {
+        "llm": config.llm.llama_server_bin if bundled_llm else None,
         "ffmpeg": config.gpu.ffmpeg_bin,
         "irodori_infer": config.tts.irodori_infer_py,
         "irodori_python": config.tts.irodori_python,

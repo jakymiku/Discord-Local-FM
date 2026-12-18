@@ -692,7 +692,7 @@ class LauncherApp(App[bool]):
         RadioApp.CSS
         + """
     LauncherApp Screen { align: center middle; }
-    #launcher { width: 78; max-width: 98%; height: 16; max-height: 98%; }
+    #launcher { width: 78; max-width: 98%; height: 19; max-height: 98%; }
     """
     )
 
@@ -709,6 +709,8 @@ class LauncherApp(App[bool]):
                 Option("⇄ 接続サーバーを切り替え・登録", id="guild"),
                 Option("★ ホスト管理者 ID を登録・管理", id="admin"),
                 Option("⚙ 放送設定を変更（音量・ニュース・YuE2・自動退出）", id="settings"),
+                Option("⬇ 自動セットアップ・モデル更新ウィザード", id="setup"),
+                Option("↻ コンポーネント更新チェック", id="updates"),
                 Option("✕ 終了", id="quit"),
                 id="launch-menu",
             )
@@ -725,7 +727,16 @@ class LauncherApp(App[bool]):
     @on(OptionList.OptionSelected, "#launch-menu")
     def launch(self, event: OptionList.OptionSelected):
         key = event.option_id
-        if key in ("start", "quit"):
+        if key in ("setup", "updates"):
+            from discord_local_fm.tui.setup_ui import SetupScreen
+
+            self.push_screen(
+                SetupScreen(
+                    self.controller, self.config_path or Path("config.toml"), check=key == "updates"
+                ),
+                self.refresh_target,
+            )
+        elif key in ("start", "quit"):
             self.exit(key == "start")
         else:
             dialog = {"guild": GuildDialog, "admin": AdminDialog, "settings": SettingsDialog}[key]

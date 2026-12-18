@@ -170,3 +170,21 @@ def test_launcher_uses_local_save_target_and_starts_live(tmp_path, monkeypatch):
     assert station.await_args.kwargs["enable_discord"]
     assert station.await_args.kwargs["with_tui"]
     assert station.await_args.kwargs["cfg_path"] == Path("config.toml")
+
+
+def test_setup_cli(tmp_path, monkeypatch, capsys):
+    import json
+
+    from discord_local_fm.setup_manager import SetupManager, UpdateInfo
+
+    monkeypatch.chdir(tmp_path)
+    assert main(["--setup", "--headless"]) == 0
+    assert json.loads(capsys.readouterr().out)["profile"]["llm"]
+
+    async def check(self):
+        return [UpdateInfo(component_id="ffmpeg", status="update_available")]
+
+    monkeypatch.setattr(SetupManager, "check_updates", check)
+    assert main(["--update"]) == 0
+    assert "update_available" in capsys.readouterr().out
+    assert not list(tmp_path.iterdir())

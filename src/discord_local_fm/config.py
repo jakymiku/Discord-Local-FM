@@ -77,6 +77,7 @@ class LlmConfig(BaseModel):
     base_url: str = "http://127.0.0.1:8080/v1"
     model: str = "Qwen4-35B-A3B-Enpitsu-JA-v2.1"
     model_path: Path | None = None
+    llama_server_bin: Path | None = None
     polystrata_dir: Path | None = None
     polystrata_vram_reserve_mib: int = Field(default=768, ge=0)
     polystrata_threads: int = Field(default=8, ge=0)
@@ -176,6 +177,7 @@ def load_app_config(path: Path) -> AppConfig:
         ("tts", "irodori_python"),
         ("gpu", "yue2_bin"),
         ("llm", "polystrata_dir"),
+        ("llm", "llama_server_bin"),
     ):
         owner = getattr(config, section)
         selected = getattr(owner, field)
