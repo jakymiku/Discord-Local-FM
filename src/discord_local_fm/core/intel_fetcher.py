@@ -527,6 +527,8 @@ class IntelFetcher:
 
     def mark_read(self, item: IntelItem) -> None:
         """Acknowledge after actual playback, never during speculative fetching."""
+        if item.category == "weather":
+            return
         if item.source_hash not in self._cache.read:
             self._cache.read = [*self._cache.read[-2047:], item.source_hash]
             self._save()
@@ -657,11 +659,14 @@ class IntelFetcher:
                 [item for item in self._cache.items if item.category == cat]
                 for cat in self._categories
             ]
-            seen = set(self._cache.read)
+            read = set(self._cache.read)
+            seen = set()
             result = []
             for row in zip_longest(*groups):
                 for item in row:
-                    if item and item.source_hash not in seen:
+                    if item and item.source_hash not in seen and (
+                        item.category == "weather" or item.source_hash not in read
+                    ):
                         seen.add(item.source_hash)
                         result.append(item.model_copy())
             return result

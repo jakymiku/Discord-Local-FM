@@ -56,6 +56,11 @@ async def test_partial_results_no_follow_and_persisted_playback_ack(tmp_path):
     assert len(news[0].source_hash) == 64
     calls = len(urls)
     assert await fetcher.fetch() == items
+    weather = next(x for x in items if x.category == "weather")
+    fetcher.mark_read(weather)
+    assert weather.source_hash not in fetcher._cache.read
+    assert await fetcher.fetch() == items
+    fetcher._cache.read.append(weather.source_hash)  # Legacy cache
     fetcher.mark_read(news[0])
     reopened = IntelFetcher(IntelConfig(), **options)
     assert await reopened.fetch() == [x for x in items if x != news[0]]

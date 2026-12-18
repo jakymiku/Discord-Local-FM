@@ -41,7 +41,7 @@ class FakeRunner:
         self.full_sec = 4.0
         self.jobs: list[TtsJob] = []
         self.engine = TtsEngine(
-            AppConfig(),
+            AppConfig(tts={"prefer_full": True}),
             GpuArbiter(RadioState()),
             refs_dir=tmp_path / "refs",
             runner=self.run,
@@ -53,6 +53,14 @@ class FakeRunner:
         self.jobs.append(job)
         self.now += self.full_sec if job.mode == "full" else 1
         write_wav(job.output_path)
+
+
+def test_default_tts_mode():
+    engine = TtsEngine(AppConfig(), GpuArbiter(RadioState()))
+    assert not engine.config.tts.prefer_full
+    assert engine.select_mode(duration_sec=10) == "turbo"
+    engine.arbiter.state.mode = RadioMode.PREBAKING
+    assert engine.select_mode(duration_sec=10, urgent=True) == "full"
 
 
 async def test_boundary_and_actual_rtf(tmp_path: Path, dj: DJPersona) -> None:
@@ -215,7 +223,10 @@ async def test_invalid_wav_never_replaces_valid_file(tmp_path: Path, dj: DJPerso
         with job.output_path.open("r+b") as stream:
             stream.truncate(44)
 
-    engine = TtsEngine(AppConfig(), GpuArbiter(RadioState()), runner=truncated)
+    engine = TtsEngine(
+        AppConfig(tts={"prefer_full": True}), GpuArbiter(RadioState()),
+        refs_dir=tmp_path / "refs", runner=truncated,
+    )
     engine.config.tts.use_ref_for_full = False
     target = tmp_path / "existing.wav"
     write_wav(target, 1)
@@ -288,6 +299,7 @@ async def test_irodori_argv_and_float_wav(
 
     monkeypatch.setattr(tts_engine, "run_process", capture)
     engine = TtsEngine(AppConfig(), GpuArbiter(RadioState()), refs_dir=tmp_path / "refs")
+    engine.config.tts.prefer_full = True
     text = "--output-wav=extra.wav & " + TEXT
     result = await engine.synthesize(text, dj, tmp_path / "talk.wav", urgent=True)
     assert result.duration_sec == 1

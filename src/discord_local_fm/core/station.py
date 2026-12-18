@@ -304,6 +304,8 @@ class Station:
                 dj, settings, mood, mails=mails, intel=[], now=datetime.now().astimezone()
             )
         )
+        if mood != self.controller.state.current_mood:
+            return []
         tracks = []
         for song in plan.tracks:
             req = TrackRequest(
@@ -312,6 +314,8 @@ class Station:
                 duration_sec=self.controller.config.discord.default_track_duration,
             )
             tracks.append(await self._track(req, song.music_caption_en, song.title_ja))
+            if mood != self.controller.state.current_mood:
+                return []
 
             if self.controller.request_queue:
                 break
@@ -325,6 +329,8 @@ class Station:
                 segments.append(
                     await self._speak(dj, talk.text, talk.style_caption, track.audio_path)
                 )
+                if mood != self.controller.state.current_mood:
+                    return []
                 index += 1
             segments.append(track)
         self._live()

@@ -96,7 +96,9 @@ class RadioController:
         self.config = config
         self.djs = dict(djs)
         self.state = RadioState(
-            batch=config.batch.model_copy(), volume_percent=config.discord.default_volume_percent
+            batch=config.batch.model_copy(),
+            volume_percent=config.discord.default_volume_percent,
+            current_mood=config.discord.default_mood,
         )
         if djs and self.state.active_dj_id not in djs:
             self.state.active_dj_id = next(iter(djs))
@@ -104,6 +106,7 @@ class RadioController:
         self.request_queue: list[TrackRequest] = []
         self.mail_queue: list[ListenerMail] = []
         self._played_tracks: deque[tuple[Path, str]] = deque(maxlen=10)
+        self._mood_handler: Callable[[], None] | None = None
         self._skip_handler: Callable[[], bool] | None = None
         self._news_handler: Callable[..., None] | None = None
 
@@ -441,11 +444,21 @@ class RadioController:
         self.state.queued_mails = len(self.mail_queue)
         return mail
 
+    def set_tts_prefer_full(self, prefer_full: bool) -> bool:
+        self.config.tts.prefer_full = bool(prefer_full)
+        return self.config.tts.prefer_full
+
+    def set_mood_handler(self, handler: Callable[[], None] | None) -> None:
+        self._mood_handler = handler
+
     def set_mood(self, mood: str, *, now: bool = False) -> str:
-        mood = mood.strip()
-        if not mood or len(mood) > 400 or any(ord(ch) < 32 for ch in mood):
+        mood = self.config.discord.validate_mood(mood)
+        if len(mood) > 400:
             raise ValueError("曲調は1〜400文字の1行で指定してください")
         self.state.current_mood = mood
+        self.config.discord.default_mood = mood
+        if self._mood_handler:
+            self._mood_handler()
         if now:
             self.skip_track()
         return mood

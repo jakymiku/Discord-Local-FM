@@ -213,11 +213,29 @@ async def test_launcher_navigation(controller, tmp_path):
     assert app.return_value is None
 
 
+async def test_tts_toggle_persists(controller, tmp_path):
+    from discord_local_fm.config import load_app_config
+
+    path = tmp_path / "config.toml"
+    app = RadioApp(controller, config_path=path, live=True)
+    async with app.run_test() as pilot:
+        await pilot.press("c", "end")
+        assert "Turbo (高速)" in app.screen.options()[-1][1]
+        await pilot.press("enter")
+        assert load_app_config(path).tts.prefer_full
+        assert "Full (高品位)" in app.screen.options()[-1][1]
+        await pilot.press("end", "enter")
+        assert not load_app_config(path).tts.prefer_full
+
+
 async def test_standalone_keys(controller, tmp_path):
+    from discord_local_fm.config import load_app_config
+
+    path = tmp_path / "config.toml"
     areas = []
     controller.set_intel_enabled(True)
     controller.set_news_handler(lambda category, area: areas.append(area))
-    app = RadioApp(controller, live=True, standalone=True, data_dir=tmp_path)
+    app = RadioApp(controller, live=True, standalone=True, data_dir=tmp_path, config_path=path)
     async with app.run_test() as pilot:
         assert "スタンドアロン｜PCスピーカー再生" in str(app.query_one("#banner", Static).render())
         status = str(app.query_one("#status", Static).render())
@@ -227,6 +245,9 @@ async def test_standalone_keys(controller, tmp_path):
         app.screen.query_one(Input).value = "夜のジャズ"
         await pilot.press("enter", "f")
         assert controller.state.current_mood == "夜のジャズ"
+        saved = load_app_config(path)
+        assert saved.discord.default_mood == "夜のジャズ"
+        assert RadioController(saved, {}).state.current_mood == "夜のジャズ"
         track = tmp_path / "tracks" / "test.wav"
         track.parent.mkdir()
         track.write_bytes(b"music")

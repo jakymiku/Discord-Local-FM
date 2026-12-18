@@ -154,6 +154,25 @@ async def test_request_lyrics_and_intro(rig, mode, caption, lyrics):
         llm.generate_lyrics.assert_not_awaited()
 
 
+async def test_mood_change_stops_old_batch_after_current_song(rig, monkeypatch):
+    rig.radio.set_batch(BatchProfile.CUSTOM, tracks=2, announcements=0)
+    rig.radio.set_mood("ambient")
+    original = rig.station._track
+    moods = []
+
+    async def track(req, *args):
+        moods.append(req.mood)
+        result = await original(req, *args)
+        if req.mood == "ambient":
+            rig.radio.set_mood("jazz")
+        return result
+
+    monkeypatch.setattr(rig.station, "_track", track)
+    await rig.queue.prefetch()
+    assert moods == ["ambient", "jazz", "jazz"]
+    assert (await rig.queue.next_segment()).audio_path.name == "2.wav"
+
+
 async def test_live_batch_then_music_only_and_mail(rig):
     rig.radio.set_batch(BatchProfile.LOW_LOAD)
     rig.radio.config.discord.default_track_duration = 95

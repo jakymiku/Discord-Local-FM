@@ -2,6 +2,7 @@
 default_tui = true              # dlfm --headless 指定時のみTUIを無効化
 
 [discord]
+default_mood = "lo-fi chill radio, soft drums, warm keys, gentle bass"
 default_volume_percent = 70     # 10〜150%
 guild_id = 0                    # Discord起動には正のテストサーバーIDが必要（0なら起動拒否）
 default_track_duration = 165    # 150〜180秒推奨
@@ -71,7 +72,7 @@ ram_experts_mib = 6144
 # irodori_python = "irodori/.venv/Scripts/python.exe"  # 専用Python
 full_checkpoint = "Aratako/Irodori-TTS-v5-Small"
 turbo_checkpoint = "Aratako/Irodori-TTS-v5-Small-MF"
-prefer_full = true
+prefer_full = false
 use_ref_for_full = true
 ref_num_candidates = 6          # DJの参照音声を生成する候補数（1〜8）
 full_cfg_scale_speaker = 3.0

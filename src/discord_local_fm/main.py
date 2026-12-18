@@ -8,7 +8,9 @@ import json
 import logging
 import os
 import sys
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
+from contextlib import contextmanager, nullcontext
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from discord_local_fm.config import (
@@ -109,6 +111,49 @@ def _private_setting(key: str, cfg_path: Path) -> str:
         if env_file.is_file():
             value = dotenv_values(env_file, interpolate=False).get(key)
     return (value or "").strip()
+
+
+@contextmanager
+def _runtime_log(data_dir: Path, *secrets: str) -> Iterator[None]:
+    path = data_dir.absolute() / "logs" / "radio.log"
+    targets = [path, path.with_suffix(".log.1"), path.with_suffix(".log.2"), *path.parents]
+    handler = None
+    try:
+        if not any(p.is_symlink() or p.is_junction() for p in targets):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(
+                path, maxBytes=1024 * 1024, backupCount=2, encoding="utf-8"
+            )
+    except OSError:
+        pass  # Logging is optional on read-only or inaccessible storage.
+    if handler is None:
+        yield
+        return
+
+    class RuntimeFormatter(logging.Formatter):
+        def format(self, record: logging.LogRecord) -> str:
+            # Exception bodies can contain credentials or user input.
+            prefix = f"{self.formatTime(record)} {record.levelname} {record.name}"
+            line = f"{prefix} {record.getMessage()}"
+            if record.exc_info:
+                line += f" ({type(record.exc_info[1]).__name__})"
+            for secret in secrets:
+                if secret:
+                    line = line.replace(secret, "[redacted]")
+            return line
+
+    logger = logging.getLogger("discord_local_fm")
+    previous = logger.level
+    handler.setFormatter(RuntimeFormatter())
+    handler.setLevel(logging.INFO)
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous)
+        handler.close()
 
 
 async def _run_station(
@@ -216,7 +261,9 @@ async def _run_station(
                 spectrum=spectrum.render_colored if spectrum is not None else None,
             ).run_async()
         )
-    await _run_until_one_stops(tasks)
+    runtime_log = _runtime_log(data_dir, discord_token, cfg.mcp.auth_token)
+    with runtime_log if playback else nullcontext():
+        await _run_until_one_stops(tasks)
 
 
 def main(argv: list[str] | None = None) -> int:

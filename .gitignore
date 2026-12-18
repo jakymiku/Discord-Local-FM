@@ -17,6 +17,8 @@ config.toml
 config/djs.toml
 
 # Runtime generated assets & caches
+data/logs/
+data/setup_manifest.json
 data/favorites/
 data/tracks/*
 !data/tracks/.gitkeep

@@ -77,9 +77,13 @@ class Scheduler:
         self._playing_request: tuple[Path, TrackRequest] | None = None
         self._durations: dict[Path, float] = {}
         controller.data_dir = data_dir
+        controller.set_mood_handler(self.clear_batch)
         controller.set_library_handler(self.enqueue_library_track)
         controller.set_progress_provider(self.request_progress)
         controller.remaining = lambda: self.remaining()
+
+    def clear_batch(self) -> None:
+        self._batch.clear()
 
     def remaining(self) -> float | None:
         return None
@@ -189,10 +193,17 @@ class Scheduler:
                 await self._prepare_priority()
                 if self._priority or self._batch or not self._realtime or not self._batch_producer:
                     return
-                batch = self.controller.state.batch.model_copy()
-                ready = await self._batch_producer(batch)
-                if not self._realtime:
-                    return
+                while True:
+                    mood = self.controller.state.current_mood
+                    batch = self.controller.state.batch.model_copy()
+                    ready = await self._batch_producer(batch)
+                    if not self._realtime:
+                        return
+                    if mood == self.controller.state.current_mood:
+                        break
+                    await self._prepare_priority()
+                    if self._priority or not self._realtime:
+                        return
                 tracks = sum(item.kind == "track" for item in ready)
                 voices = sum(item.kind == "announcement" for item in ready)
                 if (

@@ -8,7 +8,7 @@ from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from discord_local_fm.core.models import BatchProfile, BatchSettings, DJPersona
 
@@ -30,6 +30,18 @@ class DiscordConfig(BaseModel):
     guild_id: int = Field(default=0, ge=0, lt=2**64)
     default_track_duration: int = Field(default=165, ge=30, le=600)
     news_interval_tracks: int = Field(default=3, ge=1, le=20)
+    default_mood: str = Field(
+        default="lo-fi chill radio, soft drums, warm keys, gentle bass",
+        min_length=1,
+        max_length=400,
+    )
+
+    @field_validator("default_mood")
+    @classmethod
+    def validate_mood(cls, mood: str) -> str:
+        if not mood.strip() or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in mood):
+            raise ValueError("曲調は1〜400文字の1行で指定してください")
+        return mood.strip()
 
 
 class McpConfig(BaseModel):
@@ -91,7 +103,7 @@ class TtsConfig(BaseModel):
     turbo_checkpoint: str = "Aratako/Irodori-TTS-v5-Small-MF"
     full_checkpoint_path: Path | None = None
     turbo_checkpoint_path: Path | None = None
-    prefer_full: bool = True
+    prefer_full: bool = False
     use_ref_for_full: bool = True
     ref_num_candidates: int = Field(default=6, ge=1, le=8)
     full_cfg_scale_speaker: float | None = Field(default=3.0, ge=0.0, le=15.0)

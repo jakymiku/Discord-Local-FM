@@ -39,6 +39,32 @@ async def titles(scheduler: Scheduler, count: int) -> list[str]:
     return result
 
 
+async def test_mood_change_keeps_priority_and_replaces_stale_batches(radio, tmp_path):
+    moods = []
+
+    async def render(settings):
+        mood = radio.state.current_mood
+        moods.append(mood)
+        if mood == "jazz":
+            radio.set_mood("rock")
+        return [clip(tmp_path, mood)]
+
+    radio.set_mood("ambient")
+    scheduler = Scheduler(radio, data_dir=tmp_path, batch_producer=render)
+    await scheduler.prefetch()
+    priority = clip(tmp_path, "priority")
+    scheduler.enqueue_library_track(priority.audio_path, priority.title)
+    radio.set_mood("jazz")
+    assert await titles(scheduler, 2) == ["priority", "rock"]
+    assert moods == ["ambient", "jazz", "rock"]
+
+
+@pytest.mark.parametrize("mood", ["", "a\nb", "bad\x7f", "a" * 401])
+def test_invalid_default_mood(mood):
+    with pytest.raises(ValueError):
+        AppConfig(discord={"default_mood": mood})
+
+
 async def test_fifo_intro_and_track_preempt_prefetched_batch(radio, tmp_path):
     batch = AsyncMock(return_value=[clip(tmp_path, "auto")])
 

@@ -69,9 +69,12 @@ class TrackDialog(ModalScreen[str | None]):
 class StationInput(ModalScreen[None]):
     BINDINGS = [("escape", "dismiss", "戻る")]
 
-    def __init__(self, controller: RadioController, *, weather: bool = False) -> None:
+    def __init__(
+        self, controller: RadioController, config_path: Path | None = None, *, weather: bool = False
+    ) -> None:
         super().__init__()
         self.controller = controller
+        self.config_path = config_path
         self.weather = weather
 
     def compose(self) -> ComposeResult:
@@ -91,6 +94,11 @@ class StationInput(ModalScreen[None]):
                 message = f"{value}の天気を予約しました。" if queued else "ニュース取得は無効です。"
             else:
                 message = f"曲調を「{self.controller.set_mood(value)}」に変更しました。"
+                if self.config_path is not None:
+                    try:
+                        save_app_config(self.controller.config, self.config_path)
+                    except (OSError, ValueError):
+                        message += "保存失敗。変更はメモリ上のみ有効です。"
         except ValueError as exc:
             self.query_one("#hint", Static).update(str(exc))
             return
@@ -431,7 +439,7 @@ class RadioApp(App[None]):
             self.notify("スキップできる再生はありません。")
 
     def action_mood(self) -> None:
-        self.push_screen(StationInput(self.controller))
+        self.push_screen(StationInput(self.controller, self.config_path))
 
     def action_weather_area(self) -> None:
         self.push_screen(StationInput(self.controller, weather=True))
@@ -727,6 +735,7 @@ class SettingsDialog(ConfigDialog):
     def options(self):
         cfg = self.controller.config
         gpu, discord = cfg.gpu, cfg.discord
+        tts_mode = "Full (高品位)" if cfg.tts.prefer_full else "Turbo (高速)"
         idle = discord.idle_disconnect_sec
         estimate = recommended_yue2_reserve_sec(
             gpu.ace_estimated_sec_per_min,
@@ -750,6 +759,7 @@ class SettingsDialog(ConfigDialog):
             ("weather", f"天気の地点数  {cfg.intel.corner_max_weather} 都市"),
             ("news", f"ニュース件数  {cfg.intel.corner_max_news} 件"),
             ("parts", f"コーナー長さ  {self._parts[cfg.intel.corner_target_parts]}"),
+            ("tts", f"TTS 優先モード  {tts_mode}"),
         ]
 
     @on(OptionList.OptionSelected)
@@ -762,6 +772,8 @@ class SettingsDialog(ConfigDialog):
             return
         if key == "intel":
             ctrl.set_intel_enabled(not ctrl.config.intel.enabled)
+        elif key == "tts":
+            ctrl.set_tts_prefer_full(not ctrl.config.tts.prefer_full)
         elif key == "live":
             ctrl.set_yue2_live(not ctrl.config.gpu.yue2_live)
         else:
