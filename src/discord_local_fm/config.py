@@ -16,6 +16,7 @@ class UiConfig(BaseModel):
 
 
 class DiscordConfig(BaseModel):
+    default_volume_percent: int = Field(default=70, ge=10, le=150)
     guild_id: int = 0
     default_track_duration: int = Field(default=165, ge=30, le=600)
     news_interval_tracks: int = Field(default=3, ge=1, le=20)
@@ -85,7 +86,7 @@ class IntelConfig(BaseModel):
     rustxng_url: str = "http://127.0.0.1:29483"
     lightpanda_bin: str = "lightpanda"
     lightpanda_enabled: bool = False
-    weather_scope: str = "national"
+    weather_scope: Literal["major_cities", "national"] = "major_cities"
     rail_scope: str = "national_shinkansen_and_major"
     highway_scope: str = "national_congestion_and_closure"
     news_categories: list[str] = Field(default_factory=lambda: ["general", "game", "tech", "ai"])

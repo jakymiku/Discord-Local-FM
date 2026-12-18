@@ -111,6 +111,7 @@ class ShowManifest(BaseModel):
 
 
 class RadioState(BaseModel):
+    volume_percent: int = Field(default=70, ge=10, le=150)
     mode: RadioMode = RadioMode.REALTIME
     active_gpu_slot: GpuSlot = GpuSlot.IDLE
     active_dj_id: str = "dj_1"

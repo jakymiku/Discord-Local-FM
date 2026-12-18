@@ -61,6 +61,7 @@ async def test_stdio_cli_handshake_tools_and_error(tmp_path):
             "radio_set_dj",
             "radio_add_dj",
             "radio_send_mail",
+            "radio_set_volume",
             "radio_trigger_news",
             "radio_skip_track",
         }
@@ -270,3 +271,21 @@ async def test_http_mcp_auth_origin_and_size_guards(controller, monkeypatch):
     await run_mcp(controller)
     assert seen == [("127.0.0.1", 8765)]
     assert controller.state.current_mood == "piano"
+
+
+async def test_volume_and_area(controller):
+    server = create_server(controller)
+    assert await call(server, "set_volume", percent=120) == {"volume_percent": 120}
+    assert await call(server, "set_volume", delta=40) == {"volume_percent": 150}
+    assert await call(server, "set_volume", delta=-200) == {"volume_percent": 10}
+    for params in ({"percent": 9}, {"percent": 151}, {"percent": 80, "delta": 0}):
+        with pytest.raises(ToolError):
+            await call(server, "set_volume", **params)
+    assert controller.set_volume() == 10
+    requests = []
+    controller.config.intel.enabled = True
+    controller.set_news_handler(lambda category, area: requests.append((category, area)))
+    assert await call(server, "trigger_news", area="札幌") == {"queued": True}
+    with pytest.raises(ToolError):
+        await call(server, "trigger_news", area="月面")
+    assert requests == [(None, "札幌")]

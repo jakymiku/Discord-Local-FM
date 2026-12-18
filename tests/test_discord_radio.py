@@ -142,6 +142,7 @@ async def test_offline_creation_minimal_intents_and_single_guild_sync(station):
         "prebake",
         "gamemode",
         "news",
+        "volume",
         "status",
     }
     assert {option["name"] for option in commands["dj"]["options"]} == {"select", "add"}
@@ -293,10 +294,17 @@ async def test_threaded_voice_natural_completion_skip_and_shutdown(station):
         s.segments.put_nowait(segment)
     await invoke(s.bot, "join", s.admin())
     assert await asyncio.wait_for(s.voice.plays.get(), 1) == segments[0]
-    s.pcm.assert_called_with(segments[0], data_dir=s.scheduler.data_dir, executable="my-ffmpeg")
+    gain = s.pcm.call_args.kwargs["volume"]
+    s.pcm.assert_called_with(
+        segments[0], data_dir=s.scheduler.data_dir, executable="my-ffmpeg", volume=gain
+    )
+    assert gain() == pytest.approx(0.35)
+    await invoke(s.bot, "volume", s.admin(), level=100)
+    assert gain() == 0.5
     s.scheduler.prefetch.assert_awaited()
     await asyncio.to_thread(s.voice.stop)
     assert await asyncio.wait_for(s.voice.plays.get(), 1) == segments[1]
+    assert s.pcm.call_args.kwargs["volume"]() == 0.8
     assert s.ctrl.skip_track()
     assert await asyncio.wait_for(s.voice.plays.get(), 1) == segments[2]
     await invoke(s.bot, "mood", s.admin(), prompt="soul", now=True)
@@ -335,3 +343,21 @@ async def test_gamemode_never_drives_producer_and_close_releases_voice(station):
     await s.bot.close()
     assert not s.voice.is_connected() and not s.ctrl.skip_track()
     s.scheduler.prefetch.assert_not_awaited()
+
+
+async def test_volume_and_local_weather(station):
+    s = station
+    await invoke(s.bot, "join", s.admin())
+    assert "現在の音量は 70%" in await invoke(s.bot, "volume", s.admin())
+    await invoke(s.bot, "volume", s.listener(), level=110)
+    assert s.ctrl.state.volume_percent == 70
+    assert "80%" in await invoke(s.bot, "volume", s.admin(), level=80)
+    assert "65%" in await invoke(s.bot, "volume", s.admin(), delta=-15)
+    assert "どちらか一方" in await invoke(s.bot, "volume", s.admin(), level=50, delta=10)
+    assert "音量：65%" in await invoke(s.bot, "status", s.admin())
+    news = Mock()
+    s.ctrl.config.intel.enabled = True
+    s.ctrl.set_news_handler(news)
+    assert "静岡の天気" in await invoke(s.bot, "news", s.admin(), area="静岡")
+    assert "対応していない" in await invoke(s.bot, "news", s.admin(), area="架空都市")
+    news.assert_called_once_with(None, "静岡")

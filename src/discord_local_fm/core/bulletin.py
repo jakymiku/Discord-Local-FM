@@ -103,7 +103,7 @@ def _area(item: IntelItem) -> str:
 
 def select_corner_items(
     items: Sequence[IntelItem], *, category: str | None = None,
-    max_weather: int = 3, max_traffic: int = 2, max_news: int = 4,
+    max_weather: int = 5, max_traffic: int = 2, max_news: int = 4,
 ) -> tuple[IntelItem, ...]:
     weather, traffic = [], []
     news = {key: deque() for key in ("general", "tech", "game", "ai")}

@@ -6,6 +6,8 @@ import math
 import os
 import stat
 import subprocess
+import sys
+from array import array
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path, PureWindowsPath
@@ -122,6 +124,23 @@ def build_ffmpeg_args(
     return [*args, "-f", "s16le", "pipe:1"]
 
 
+def scale_pcm16(frame: bytes, gain: float) -> bytes:
+    """Apply saturating gain to signed little-endian 16-bit samples."""
+    if gain == 1.0:
+        return frame
+    if gain <= 0 or not math.isfinite(gain):
+        return bytes(len(frame))
+    samples = array("h", frame)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    for i, sample in enumerate(samples):
+        value = sample * gain
+        samples[i] = 32767 if value >= 32767 else -32768 if value <= -32768 else int(value)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples.tobytes()
+
+
 class PCMSource(AudioSource):
     """Pass to VoiceClient.play(). The discord.py audio thread owns read and cleanup."""
 
@@ -133,8 +152,10 @@ class PCMSource(AudioSource):
         *,
         data_dir: Path = Path("data"),
         executable: str = "ffmpeg",
+        volume: Callable[[], float] | float = 1.0,
         on_pcm: Callable[[bytes], None] | None = None,
     ) -> None:
+        self._volume = volume
         self._on_pcm = on_pcm
         self._process = subprocess.Popen(
             build_ffmpeg_args(segment, data_dir=data_dir, executable=executable),
@@ -158,6 +179,8 @@ class PCMSource(AudioSource):
         if frame:
             # A partial final block is not a reason to discard the last syllable.
             frame = frame.ljust(FRAME_BYTES, b"\0")
+            volume = self._volume
+            frame = scale_pcm16(frame, volume() if callable(volume) else volume)
             if self._on_pcm is not None:
                 with suppress(Exception):
                     self._on_pcm(frame)

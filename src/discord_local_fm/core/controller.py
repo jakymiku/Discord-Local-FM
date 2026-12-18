@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 from discord_local_fm.config import AppConfig
 from discord_local_fm.core.gpu_arbiter import GpuArbiter
+from discord_local_fm.core.intel_fetcher import resolve_weather_area
 from discord_local_fm.core.models import (
     BatchProfile,
     BatchSettings,
@@ -23,14 +24,16 @@ class RadioController:
     def __init__(self, config: AppConfig, djs: dict[str, DJPersona]) -> None:
         self.config = config
         self.djs = dict(djs)
-        self.state = RadioState(batch=config.batch.model_copy())
+        self.state = RadioState(
+            batch=config.batch.model_copy(), volume_percent=config.discord.default_volume_percent
+        )
         if djs and self.state.active_dj_id not in djs:
             self.state.active_dj_id = next(iter(djs))
         self.gpu = GpuArbiter(self.state)
         self.request_queue: list[TrackRequest] = []
         self.mail_queue: list[ListenerMail] = []
         self._skip_handler: Callable[[], bool] | None = None
-        self._news_handler: Callable[[str | None], None] | None = None
+        self._news_handler: Callable[..., None] | None = None
 
     def get_status(self) -> RadioState:
         self.state.queued_requests = len(self.request_queue)
@@ -109,13 +112,31 @@ class RadioController:
     def skip_track(self) -> bool:
         return self._skip_handler() if self._skip_handler is not None else False
 
-    def set_news_handler(self, handler: Callable[[str | None], None] | None) -> None:
+    def set_news_handler(self, handler: Callable[..., None] | None) -> None:
         self._news_handler = handler
 
-    def trigger_news(self, category: str | None = None) -> bool:
+    def set_volume(self, percent: int | None = None, *, delta: int | None = None) -> int:
+        if percent is not None and delta is not None:
+            raise ValueError("level と delta はどちらか一方を指定してください。")
+        if delta is not None:
+            if type(delta) is not int:
+                raise ValueError("増減量は整数で指定してください。")
+            percent = max(10, min(150, self.state.volume_percent + delta))
+        if percent is not None:
+            if type(percent) is not int or not 10 <= percent <= 150:
+                raise ValueError("音量は10〜150の整数で指定してください。")
+            self.state.volume_percent = percent
+        return self.state.volume_percent
+
+    def trigger_news(self, category: str | None = None, *, area: str | None = None) -> bool:
+        if area is not None:
+            resolve_weather_area(area)
         if category not in (None, "weather", "rail", "highway", "general", "game", "tech", "ai"):
             raise ValueError("未対応の情報カテゴリです")
         if self._news_handler is None or not self.config.intel.enabled:
             return False
-        self._news_handler(category)
+        if area is None:
+            self._news_handler(category)
+        else:
+            self._news_handler(category, area)
         return True

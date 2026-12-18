@@ -90,7 +90,15 @@ def test_corner_diversity_severity_and_verified_traffic():
         rail.model_copy(update={"fetched_at": datetime.now() - timedelta(minutes=16)}),
     ]
     items = weather + unsafe + news + [rail]
-    assert select_corner_items(items) == (
+    assert select_corner_items(items, max_weather=3) == (
         weather[1], weather[4], weather[3], rail, news[4], news[2], news[0], news[3],
     )
     assert select_corner_items(items, category="game") == tuple(news[:2])
+
+
+def test_five_weather_cities():
+    from discord_local_fm.core.bulletin import select_corner_items
+
+    cities = ["東京", "大阪", "名古屋", "札幌", "福岡"]
+    items = [_item("weather", city, "晴れ。", "https://www.jma.go.jp/forecast") for city in cities]
+    assert sorted(i.title for i in select_corner_items(items)) == sorted(cities)

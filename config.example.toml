@@ -2,6 +2,7 @@
 default_tui = true              # dlfm --headless 指定時のみTUIを無効化
 
 [discord]
+default_volume_percent = 70     # 10〜150%
 guild_id = 0                    # Discord起動には正のテストサーバーIDが必要（0なら起動拒否）
 default_track_duration = 165    # 150〜180秒推奨
 news_interval_tracks = 3        # 3曲ごとにニュース・天気・交通枠
@@ -76,7 +77,7 @@ corner_target_parts = 3 # コーナーの分割数の目安（1〜4、通常は3
 rustxng_url = "http://127.0.0.1:29483"
 lightpanda_enabled = false # 必要な場合だけ、信頼済み実行ファイルの絶対パスを指定
 lightpanda_bin = "lightpanda"
-weather_scope = "national"
+weather_scope = "major_cities"  # 東京・大阪・名古屋・札幌・福岡、全国は "national"
 rail_scope = "national_shinkansen_and_major"
 highway_scope = "national_congestion_and_closure"
 news_categories = ["general", "game", "tech", "ai"]

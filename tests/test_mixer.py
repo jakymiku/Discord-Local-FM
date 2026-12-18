@@ -175,3 +175,26 @@ def test_renamed_playlist_is_not_followed(tmp_path):
     with pytest.raises(RuntimeError, match="ffmpeg"):
         source.read()
     assert source.read() == b""
+
+
+def test_pcm_gain_and_live_frames(tmp_path, monkeypatch):
+    from struct import pack
+
+    from discord_local_fm.core.mixer import scale_pcm16
+
+    samples = pack("<4h", -22000, 22000, -200, 400)
+    assert scale_pcm16(samples, 2) == pack("<4h", -32768, 32767, -400, 800)
+    assert scale_pcm16(samples, 1) == samples
+    assert scale_pcm16(samples, -1) == bytes(8)
+    launch = Mock()
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    launch.return_value.stdout.read.return_value = samples * (FRAME_BYTES // 8)
+    segment = ShowSegment(kind="track", audio_path=asset(tmp_path, "tracks/test.wav"))
+    gain = 1.0
+    source = PCMSource(segment, data_dir=tmp_path, volume=lambda: gain)
+    assert source.read()[:8] == samples
+    gain = 0.5
+    assert source.read()[:8] == pack("<4h", -11000, 11000, -100, 200)
+    gain = 0
+    assert source.read() == bytes(FRAME_BYTES)
+    source.cleanup()

@@ -180,9 +180,16 @@ class RadioBot(discord.Client):
             with suppress(RuntimeError):
                 loop.call_soon_threadsafe(finish, error)
 
+        base_gain = 0.50 if segment.kind == "track" else 0.80
+
+        def volume() -> float:
+            return self.controller.state.volume_percent / 100.0 * base_gain
+
         spectrum = self._spectrum
         if spectrum is None:
-            source = PCMSource(segment, data_dir=self.scheduler.data_dir, executable=self.ffmpeg)
+            source = PCMSource(
+                segment, data_dir=self.scheduler.data_dir, executable=self.ffmpeg, volume=volume
+            )
         else:
             token = spectrum.begin()
 
@@ -191,7 +198,8 @@ class RadioBot(discord.Client):
 
             try:
                 source = PCMSource(
-                    segment, data_dir=self.scheduler.data_dir, executable=self.ffmpeg, on_pcm=tap
+                    segment, data_dir=self.scheduler.data_dir, executable=self.ffmpeg,
+                    on_pcm=tap, volume=volume,
                 )
             except BaseException:
                 spectrum.end(token)

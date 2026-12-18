@@ -49,10 +49,12 @@ class LiveScheduler(Scheduler):
         self._bulletins: dict[Path, tuple[IntelItem, ...]] = {}
         self._nonfinal: set[Path] = set()
         self.current_bed: Path | None = None
+        self.news_area: str | None = None
         self.news_category: str | None = None
         self.on_air_hashes: frozenset[str] = frozenset()
 
-    def request_news(self, category: str | None = None) -> None:
+    def request_news(self, category: str | None = None, area: str | None = None) -> None:
+        self.news_area = area
         self.news_category = category
         super().request_news()
 
@@ -313,13 +315,32 @@ class Station:
 
     async def _news(self) -> ShowSegment | list[ShowSegment] | None:
         self._live()
+        area, self.scheduler.news_area = self.scheduler.news_area, None
         category, self.scheduler.news_category = self.scheduler.news_category, None
         config = self.controller.config.intel
         if not config.enabled:
             return None
-        items = await self.runtime.intel.fetch()
-        self._live()
-        items = [item for item in items if item.source_hash not in self.scheduler.on_air_hashes]
+        target_parts = config.corner_target_parts
+        items = []
+        if area is None or category not in (None, "weather"):
+            fetched = await self.runtime.intel.fetch()
+            self._live()
+            items = [
+                item for item in fetched
+                if item.source_hash not in self.scheduler.on_air_hashes
+                and (area is None or item.category == category)
+            ]
+        if area is not None:
+            forecast = await self.runtime.intel.fetch_weather_area(area)
+            self._live()
+            if forecast:
+                items.insert(0, forecast)
+            if category in (None, "weather"):
+                target_parts = 1
+                category = "weather"
+            else:
+                # The requested category is already filtered above. Include weather too.
+                category = None
         candidates = build_bulletin(items, category=category)
         bulletin = render_bulletin(candidates)
         short = config.bulletin_mode == "short"
@@ -338,14 +359,15 @@ class Station:
                     self._live()
                     planned = await self._session.run(
                         lambda client: client.generate_news_corner(
-                            dj, enriched, target_parts=config.corner_target_parts
+                            dj, enriched, target_parts=target_parts
                         )
                     )
                 # The wire schema is more permissive than the live clip budget.
                 # Only an explicit one-part target may air a single generated clip.
                 if (
                     planned
-                    and min(2, config.corner_target_parts) <= len(planned.parts) <= 4
+                    and min(2, target_parts) <= len(planned.parts) <= 4
+                    and (area is None or target_parts != 1 or len(planned.parts) == 1)
                     and all(50 <= len(part) <= 280 for part in planned.parts)
                 ):
                     bulletin = planned

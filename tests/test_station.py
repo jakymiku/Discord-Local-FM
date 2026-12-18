@@ -468,3 +468,48 @@ async def test_corner_enriches_and_acks_only_after_last_part(rig, monkeypatch, t
         fallback = await rig.station._news()
         assert fallback.kind == "news" and item.title in rig.speech[-1].text
         assert len(rig.speech[-1].text) <= 150
+
+
+@pytest.mark.parametrize("category", [None, "weather", "tech"])
+async def test_weather_request(rig, monkeypatch, category):
+    from discord_local_fm.core.bulletin import Bulletin
+
+    rig.radio.config.intel.enabled = True
+    intel = rig.runtime.intel
+    local = IntelItem(
+        category="weather", title="静岡", summary="今日は、晴れるでしょう。",
+        source_url="https://www.jma.go.jp/forecast", source_hash="local",
+    )
+    tech = IntelItem(category="tech", title="新技術の発表", summary="", source_hash="tech")
+    intel.fetch.return_value = [tech, local.model_copy(update={"title": "東京"})]
+    monkeypatch.setattr(intel, "fetch_weather_area", AsyncMock(return_value=local))
+    expected = [local, tech] if category == "tech" else [local]
+    parts = ("静岡の天気をお伝えします。" * 5,) * (3 if category == "tech" else 1)
+    generate = AsyncMock(return_value=Bulletin(" ".join(parts), tuple(expected), parts))
+    monkeypatch.setattr(rig.runtime.llm, "generate_news_corner", generate)
+    assert rig.radio.trigger_news(category, area="静岡")
+    await rig.queue.prefetch()
+    intel.fetch_weather_area.assert_awaited_once_with("静岡")
+    if category != "tech":
+        intel.fetch.assert_not_awaited()
+    generate.assert_awaited_once_with(DJ, expected, target_parts=len(parts))
+    assert tuple(job.text for job in rig.speech) == parts
+    assert rig.queue.news_area is rig.queue.news_category is None
+
+
+async def test_short_weather_request_and_missing_forecast(rig, monkeypatch):
+    rig.radio.config.intel.enabled = True
+    rig.radio.config.intel.bulletin_mode = "short"
+    local = IntelItem(
+        category="weather", title="那覇", summary="今日は、晴れるでしょう。",
+        source_url="https://www.jma.go.jp/forecast", source_hash="local",
+    )
+    intel = rig.runtime.intel
+    fetch = AsyncMock(side_effect=[None, local])
+    monkeypatch.setattr(intel, "fetch_weather_area", fetch)
+    assert rig.radio.trigger_news(area="那覇")
+    assert await rig.station._news() is None
+    assert rig.radio.trigger_news(area="那覇")
+    assert (await rig.station._news()).kind == "news"
+    assert "那覇" in rig.speech[0].text
+    intel.fetch.assert_not_awaited()

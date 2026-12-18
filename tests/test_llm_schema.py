@@ -1,12 +1,13 @@
 """Local inference contract, validated entirely against mock completions."""
 
 import json
+from datetime import datetime
 
 import httpx
 import pytest
 
 from discord_local_fm.config import LlmConfig
-from discord_local_fm.core.llm_client import Announcement, LLMClient
+from discord_local_fm.core.llm_client import Announcement, LLMClient, _now_context
 from discord_local_fm.core.models import BatchSettings, DJPersona, IntelItem, ListenerMail
 
 DJ = DJPersona(
@@ -17,6 +18,8 @@ DJ = DJPersona(
     default_style_caption="静かに",
     news_style_caption="明瞭に",
 )
+NOW = datetime(2026, 12, 18, 7, 5)
+CONTEXT = {"date": "2026年12月18日", "weekday": "金曜日", "time": "7時05分", "time_of_day": "朝"}
 TRACK = {"title_ja": "夜空", "music_caption_en": "quiet instrumental waltz"}
 TALK = {"text": "[calm, measured narration]こんばんは。", "style_caption": "穏やかに"}
 
@@ -38,15 +41,21 @@ async def test_batch_in_one_request(n, m):
     client = LLMClient(LlmConfig(), transport=httpx.MockTransport(reply))
     assert client.server_args == ("--ram-experts-mib", "6144")
     settings = BatchSettings(tracks_per_batch=n, announcements_per_batch=m)
-    plan = await client.generate_batch(DJ, settings, "静かな夜")
+    plan = await client.generate_batch(DJ, settings, "静かな夜", now=NOW)
     assert not plan.fallback and len(plan.tracks) == n and len(plan.announcements) == m
     assert len(calls) == 1
     body = calls[0]
+    system, user = body["messages"]
+    assert json.loads(user["content"])["now"] == CONTEXT
+    assert "日付・曜日・時刻" in system["content"] and "挨拶" in system["content"]
     assert body["model"] == LlmConfig().model
     schema = body["response_format"]["json_schema"]
     assert schema["strict"] and schema["schema"]["additionalProperties"] is False
     assert schema["schema"]["properties"]["announcements"]["maxItems"] == m
-    prompt = body["messages"][0]["content"]
+    prompt = system["content"]
+    assert "music_caption_en" in prompt and "時間帯に引っ張られず" in prompt
+    assert "ジャンル本来のテンポ" in prompt and "具体的なBPM目安" in prompt
+    assert "勝手にスローやチル系へ寄せない" in prompt
     assert "曲名は日本語、音楽の説明は英語のASCII文字でジャンル・楽器・雰囲気を記す。" in prompt
     assert "style_caption" in prompt and "放送エフェクト" in prompt
     assert DJ.persona_prompt in prompt and "[pause]" in prompt
@@ -120,7 +129,12 @@ async def test_auto_lyrics_and_no_untagged_fallback():
 
 async def test_llama_object_compatibility_and_offline_caption():
     def reply(request):
-        if json.loads(request.content)["response_format"]["type"] == "json_schema":
+        body = json.loads(request.content)
+        prompt = body["messages"][0]["content"]
+        assert "ジャンル本来のテンポ" in prompt and "具体的なBPM目安" in prompt
+        assert "勝手にスローやチル系へ寄せない" in prompt
+        assert "歌の有無は記載しない" in prompt
+        if body["response_format"]["type"] == "json_schema":
             return httpx.Response(400)
         return _completion({"caption": "quiet swing"})
 
@@ -151,6 +165,8 @@ async def test_news_corner_schema_and_untrusted_body(bad):
     def reply(request):
         system, user = json.loads(request.content)["messages"]
         prompt = system["content"]
+        assert json.loads(user["content"])["now"] == CONTEXT
+        assert "日付・時刻" in prompt and "『今日』『明日』" in prompt
         assert "4パート" in prompt and DJ.news_style_caption in prompt
         assert "英語のASCII文字" not in prompt and "曲名は日本語" not in prompt
         assert "架空の曲名や英語の音楽ジャンル・楽器説明は絶対に書かない" in prompt
@@ -159,8 +175,16 @@ async def test_news_corner_schema_and_untrusted_body(bad):
 
     client = LLMClient(LlmConfig(), transport=httpx.MockTransport(reply))
     assert await client.generate_news_corner(DJ, []) is None
-    result = await client.generate_news_corner(DJ, [item], target_parts=9)
+    result = await client.generate_news_corner(DJ, [item], target_parts=9, now=NOW)
     if bad:
         assert result is None
     else:
         assert result.parts == (speech, speech) and result.items == (item,)
+
+
+@pytest.mark.parametrize(
+    ("hour", "period"),
+    [(3, "深夜"), (4, "早朝"), (7, "朝"), (11, "昼"), (16, "夕方"), (19, "夜"), (23, "深夜")],
+)
+def test_time_of_day_boundaries(hour, period):
+    assert _now_context(NOW.replace(hour=hour))["time_of_day"] == period

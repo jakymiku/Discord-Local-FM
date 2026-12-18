@@ -192,15 +192,45 @@ class RadioCommands(app_commands.Group, name="radio", description="ローカルF
             await reply(interaction, "お便りを受け付けました。")
 
     @app_commands.command(description="ニュース枠をリクエスト")
+    @app_commands.describe(area="天気を聞きたい地名（例: 札幌、静岡、沖縄）")
     async def news(
-        self, interaction: discord.Interaction, category: Category | None = None
+        self, interaction: discord.Interaction, category: Category | None = None,
+        area: app_commands.Range[str, 1, 32] | None = None,
     ) -> None:
         if await self.bot.allowed(interaction):
-            accepted = self.bot.controller.trigger_news(category)
+            try:
+                accepted = self.bot.controller.trigger_news(category, area=area)
+            except ValueError:
+                await reply(
+                    interaction, "対応していない地名です（例: 東京・大阪・札幌・静岡・那覇 など）。"
+                )
+                return
+            topic = f"{area.strip()}の天気" if area else "ニュース"
+            if area and category not in (None, "weather"):
+                topic += "・ニュース"
             await reply(
                 interaction,
-                "ニュースを予約しました。" if accepted else "ニュースは利用できません。",
+                f"{topic}を予約しました。" if accepted else "ニュースは利用できません。",
             )
+
+    @app_commands.command(description="再生中の音量を確認・変更")
+    @app_commands.describe(level="音量（%）", delta="現在の音量からの増減（%）")
+    async def volume(
+        self, interaction: discord.Interaction,
+        level: app_commands.Range[int, 10, 150] | None = None,
+        delta: app_commands.Range[int, -50, 50] | None = None,
+    ) -> None:
+        if not await self.bot.allowed(interaction):
+            return
+        try:
+            vol = self.bot.controller.set_volume(level, delta=delta)
+        except ValueError as exc:
+            await reply(interaction, str(exc))
+            return
+        if level is None and delta is None:
+            await reply(interaction, f"現在の音量は {vol}% です。")
+        else:
+            await reply(interaction, f"音量を {vol}% にしました。")
 
     @app_commands.command(description="放送・GPU・キュー・作り置きの状態を確認")
     async def status(self, interaction: discord.Interaction) -> None:
@@ -210,5 +240,6 @@ class RadioCommands(app_commands.Group, name="radio", description="ローカルF
                 interaction,
                 f"放送：{state.mode.value} / GPU：{state.active_gpu_slot.value}\n"
                 f"待ち曲：{state.queued_requests}件 / お便り：{state.queued_mails}件\n"
-                f"バッチ：{state.batch.profile.value} / 作り置き：{self.bot.bake_status}",
+                f"音量：{state.volume_percent}% / バッチ：{state.batch.profile.value}"
+                f" / 作り置き：{self.bot.bake_status}",
             )

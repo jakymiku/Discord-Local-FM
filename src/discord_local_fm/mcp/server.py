@@ -214,9 +214,18 @@ def _tools(controller: RadioController, prebake: Prebake | None) -> list[Tool]:
         return {"queued_mails": controller.get_status().queued_mails}
 
     @expose
-    async def radio_trigger_news(category: Category | None = None) -> dict[str, bool]:
+    async def radio_set_volume(
+        percent: StrictInt | None = None, delta: StrictInt | None = None
+    ) -> dict[str, int]:
+        """Read playback volume or set it by percentage or relative change."""
+        return {"volume_percent": controller.set_volume(percent, delta=delta)}
+
+    @expose
+    async def radio_trigger_news(
+        category: Category | None = None, area: str | None = None
+    ) -> dict[str, bool]:
         """Request a bulletin from the station; queued=false when not available."""
-        return {"queued": controller.trigger_news(category)}
+        return {"queued": controller.trigger_news(category, area=area)}
 
     @expose
     async def radio_skip_track() -> dict[str, bool]:

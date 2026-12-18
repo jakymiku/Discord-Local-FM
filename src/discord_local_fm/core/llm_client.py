@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Annotated, TypeVar
 
 import httpx
@@ -147,6 +148,29 @@ _MUSIC_RULES = (
 )
 
 
+def _now_context(now: datetime | None = None) -> dict[str, str]:
+    now = now or datetime.now().astimezone()
+    hour = now.hour
+    if 4 <= hour <= 6:
+        period = "早朝"
+    elif 7 <= hour <= 10:
+        period = "朝"
+    elif 11 <= hour <= 15:
+        period = "昼"
+    elif 16 <= hour <= 18:
+        period = "夕方"
+    elif 19 <= hour <= 22:
+        period = "夜"
+    else:
+        period = "深夜"
+    return {
+        "date": f"{now.year}年{now.month}月{now.day}日",
+        "weekday": "月火水木金土日"[now.weekday()] + "曜日",
+        "time": f"{hour}時{now.minute:02d}分",
+        "time_of_day": period,
+    }
+
+
 class LLMClient:
     def __init__(
         self,
@@ -244,15 +268,19 @@ class LLMClient:
         return render_bulletin(candidates, selected=result.selected if result else None)
 
     async def generate_news_corner(
-        self, dj: DJPersona, items: Sequence[IntelItem], *, target_parts: int = 3
+        self, dj: DJPersona, items: Sequence[IntelItem], *,
+        target_parts: int = 3, now: datetime | None = None,
     ) -> Bulletin | None:
         if not items:
             return None
         target_parts = max(1, min(4, target_parts))
+        duration = "短く" if target_parts == 1 else "約2分（合計450〜700文字目安）で"
         prompt = (
             f" DJ設定: {clean_text(dj.persona_prompt, 800)}。"
             f"報道時の話し方: {clean_text(dj.news_style_caption, 100)}。"
-            "自然なFMラジオのニュース・天気コーナー原稿を約2分（合計450〜700文字目安）で作る。"
+            f"自然なFMラジオのニュース・天気コーナー原稿を{duration}作る。"
+            "現在の日時情報（now）を踏まえ、冒頭や区切りで今の日付・時刻に自然に触れつつ、"
+            "予報の『18日』『19日』なども『今日』『明日』など聞き取りやすく言い換える。"
             f"締めまで全{target_parts}パート（各100〜260文字、改行なし）に収め、余談のパートは足さない。"
             "各パートの上限を優先し、資料が少なければ短くする。"
             "気象庁の予報本文を地域ごとにわかりやすく要約し、次に交通情報を伝える。"
@@ -271,7 +299,9 @@ class LLMClient:
              "body": clean_text(i.summary, 1200)}
             for i in items
         ]
-        parsed = await self._ask(_NewsCorner, prompt, {"items": references})
+        parsed = await self._ask(
+            _NewsCorner, prompt, {"now": _now_context(now), "items": references}
+        )
         if not parsed:
             return None
         parts = tuple(p.text for p in parsed.parts)
@@ -292,13 +322,19 @@ class LLMClient:
         intel: Sequence[IntelItem] = (),
         requests: Sequence[TrackRequest] = (),
         mails: Sequence[ListenerMail] = (),
+        now: datetime | None = None,
     ) -> BatchPlan:
         n, m = batch.tracks_per_batch, batch.announcements_per_batch
         prompt = (
             f" DJ設定: {clean_text(dj.persona_prompt, 800)}。曲を{n}曲、トークを{m}本作る。"
+            "現在の日時情報（now）を把握し、時間帯に合った自然な挨拶をする。"
+            "毎回ではなく時々、今の日付・曜日・時刻をさりげなく伝える。"
             "各トークは対応する曲の直前に流れる。曲数とトーク数が同じときは、"
             "1本目で1曲目、2本目で2曲目というように1対1で次の曲を紹介する。"
             "リクエスト順を優先し、該当曲の前にリスナー名とテーマを自然に紹介する。"
+            "曲の説明（music_caption_en）はDJ設定の落ち着いた雰囲気や時間帯に引っ張られず、"
+            "指定されたmoodやリクエストのジャンル本来のテンポ（具体的なBPM目安を含む）・"
+            "リズム・エネルギー感を忠実に英語で表現する。勝手にスローやチル系へ寄せない。"
             "歌なしの曲は instrumental と明記。トークは300文字以内、改行なし。"
             f"通常の話し方: {clean_text(dj.default_style_caption, 100)}。"
             f"報道時の話し方: {clean_text(dj.news_style_caption, 100)}。"
@@ -307,6 +343,7 @@ class LLMClient:
             f"Irodori-TTS v5 のタグは次から必要なものだけ1本3個まで: {' '.join(TAGS)}。"
         )
         data = {
+            "now": _now_context(now),
             "mood": clean_text(mood, 400),
             "requests": [
                 {
@@ -373,7 +410,8 @@ class LLMClient:
     async def translate_caption(self, mood: str, *, instrumental: bool = True) -> str:
         out = await self._ask(
             _Caption,
-            _MUSIC_RULES + " 曲調を英語に訳す。歌の有無は記載しない。",
+            _MUSIC_RULES + " 曲調を英語に訳す。ジャンル本来のテンポ（具体的なBPM目安を含む）・"
+            "楽器・エネルギー感を忠実に記し、勝手にスローやチル系へ寄せない。歌の有無は記載しない。",
             {"mood": clean_text(mood, 400)},
         )
         caption = out.caption if out else _DEFAULT

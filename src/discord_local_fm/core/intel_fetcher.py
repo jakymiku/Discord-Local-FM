@@ -41,6 +41,56 @@ _OFFICES = (
     + [f"{i:02}0000" for i in range(2, 46)]
     + "460100 471000 472000 473000 474000".split()
 )
+_FORECAST = f"{_JMA}/forecast/data/overview_forecast"
+_MAJOR_CITIES = (
+    ("130000", "東京"), ("270000", "大阪"), ("230000", "名古屋"),
+    ("016000", "札幌"), ("400000", "福岡"),
+)
+_CITY_LABELS = {
+    "東京都": "東京", "大阪府": "大阪", "愛知県": "名古屋",
+    "石狩・空知・後志地方": "札幌", "福岡県": "福岡",
+}
+# Prefecture order follows JIS X 0401. Use representative offices for split areas.
+_PREFECTURES = (
+    "北海道 青森県 岩手県 宮城県 秋田県 山形県 福島県 茨城県 栃木県 群馬県 埼玉県 千葉県 "
+    "東京都 神奈川県 新潟県 富山県 石川県 福井県 山梨県 長野県 岐阜県 静岡県 愛知県 三重県 "
+    "滋賀県 京都府 大阪府 兵庫県 奈良県 和歌山県 鳥取県 島根県 岡山県 広島県 山口県 "
+    "徳島県 香川県 愛媛県 高知県 福岡県 佐賀県 長崎県 熊本県 大分県 宮崎県 鹿児島県 沖縄県"
+).split()
+_AREA_CODES = {
+    name: {1: "016000", 46: "460100", 47: "471000"}.get(i, f"{i:02}0000")
+    for i, name in enumerate(_PREFECTURES, 1)
+}
+_AREA_CODES.update({name[:-1]: code for name, code in _AREA_CODES.items()})
+_AREA_CODES.update({city: code for code, city in _MAJOR_CITIES})
+for _code, _names in {
+    "011000": "宗谷 稚内", "012000": "旭川 上川 留萌", "013000": "網走 北見 紋別",
+    "014100": "釧路 根室 帯広 十勝", "015000": "室蘭 胆振 日高",
+    "016000": "石狩 空知 後志 小樽", "017000": "函館 渡島 檜山",
+    "030000": "盛岡", "040000": "仙台", "080000": "水戸", "090000": "宇都宮",
+    "100000": "前橋", "110000": "さいたま", "140000": "横浜 川崎 相模原",
+    "170000": "金沢", "190000": "甲府", "200000": "松本", "220000": "浜松",
+    "240000": "津", "250000": "大津", "270000": "堺", "280000": "神戸 姫路",
+    "320000": "松江", "370000": "高松", "380000": "松山", "400000": "北九州",
+    "471000": "那覇", "472000": "南大東", "473000": "宮古島", "474000": "石垣",
+}.items():
+    _AREA_CODES.update(dict.fromkeys(_names.split(), _code))
+
+
+def resolve_weather_area(area: str) -> tuple[str, str]:
+    if not isinstance(area, str) or any(unicodedata.category(c).startswith("C") for c in area):
+        raise ValueError("不正な地名です")
+    name = unicodedata.normalize("NFKC", area).strip()
+    if name.endswith("市") and name[:-1] not in _PREFECTURES:
+        name = name[:-1]
+    if name not in _AREA_CODES:
+        raise ValueError("対応していない地名です")
+    label = "北海道" if name == "北海" else name
+    if name in _PREFECTURES and name != "北海道":
+        label = name[:-1]
+    return _AREA_CODES[name], label
+
+
 _TRAFFIC = {
     "rail": (
         "全国 新幹線 在来線 運転見合わせ 遅延 運行情報",
@@ -174,15 +224,17 @@ class _Source:
     kind: str
     url: str
     query: str = ""
+    label: str = ""
 
 
-def _sources(category: str, render: bool) -> list[_Source]:
+def _sources(category: str, render: bool, *, weather_scope: str = "major_cities") -> list[_Source]:
     if category == "weather":
+        codes = _OFFICES if weather_scope == "national" else [code for code, _ in _MAJOR_CITIES]
         return [
             _Source(category, "warning", f"{_JMA}/warning/data/warning/map.json"),
             *(
-                _Source(category, "forecast", f"{_JMA}/forecast/data/overview_forecast/{code}.json")
-                for code in _OFFICES
+                _Source(category, "forecast", f"{_FORECAST}/{code}.json")
+                for code in codes
             ),
         ]
     if category in _TRAFFIC:
@@ -309,7 +361,8 @@ def _rows(source: _Source, text: str):
                         dated.append(paragraph.strip())
                     else:
                         background.append(paragraph.strip())
-                yield data.get("targetArea"), "\n".join(dated + background)
+                area = data.get("targetArea")
+                yield source.label or _CITY_LABELS.get(area, area), "\n".join(dated + background)
             return
         if source.kind == "warning":
             # Use official wording, never guess a warning level from a numeric code.
@@ -407,6 +460,7 @@ async def _lightpanda(binary: Path, url: str) -> str:
 
 
 class _Cache(BaseModel):
+    weather_scope: str = ""
     checked: dict[str, float] = Field(default_factory=dict)
     items: list[IntelItem] = Field(default_factory=list)
     read: list[str] = Field(default_factory=list, max_length=2048)
@@ -451,6 +505,10 @@ class IntelFetcher:
                 self._cache = _Cache.model_validate_json(stream.read(_CACHE_LIMIT))
         except (ValueError, OSError):
             self._cache = _Cache()
+        self._weather_scope = config.weather_scope
+        if self._cache.weather_scope != self._weather_scope:
+            self._cache.checked.pop("weather", None)
+            self._cache.weather_scope = self._weather_scope
 
     def _save(self) -> None:
         path = self._cache_path
@@ -544,6 +602,13 @@ class IntelFetcher:
             await asyncio.gather(*tasks)
         return result
 
+    async def fetch_weather_area(self, area: str) -> IntelItem | None:
+        code, label = resolve_weather_area(area)
+        source = _Source("weather", "forecast", f"{_FORECAST}/{code}.json", label=label)
+        async with httpx.AsyncClient(transport=self._transport, trust_env=False) as client:
+            items = await self._collect(source, client, asyncio.Semaphore(1))
+        return items[0] if items and items[0].summary else None
+
     async def fetch(self) -> list[IntelItem]:
         """Refresh only due categories, returning unread items in round-robin order."""
         async with self._lock:
@@ -562,7 +627,9 @@ class IntelFetcher:
                 async with httpx.AsyncClient(transport=self._transport, trust_env=False) as client:
                     tasks = []
                     for cat in due:
-                        for src in _sources(cat, self._render is not None):
+                        for src in _sources(
+                            cat, self._render is not None, weather_scope=self._weather_scope
+                        ):
                             gate = weather if cat == "weather" else web
                             tasks.append(
                                 asyncio.create_task(

@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from discord_local_fm.config import IntelConfig
-from discord_local_fm.core.intel_fetcher import IntelFetcher
+from discord_local_fm.core.intel_fetcher import IntelFetcher, resolve_weather_area
 
 _FEED = """<rss><channel><item>
 <title>ゲームショウ開催</title>
@@ -230,3 +230,61 @@ def test_long_jma_forecast_keeps_dated_and_background_paragraphs():
     data = json.dumps({"targetArea": "東京", "text": "気圧配置です。\n" + forecast})
     source = _Source("weather", "forecast", "https://www.jma.go.jp/130000.json")
     assert _parse(source, data)[0].summary == forecast + " 気圧配置です。"
+
+
+async def test_weather_scope_and_labels(tmp_path):
+    offices = {
+        "130000": "東京都", "270000": "大阪府", "230000": "愛知県",
+        "016000": "石狩・空知・後志地方", "400000": "福岡県",
+    }
+    calls = []
+
+    def reply(request):
+        if request.url.host == "www.jma.go.jp":
+            code = request.url.path.split("/")[-1].removesuffix(".json")
+            calls.append(code)
+            if code in offices:
+                return httpx.Response(200, json={"targetArea": offices[code], "text": "晴れ"})
+        return httpx.Response(503)
+
+    options = dict(cache_dir=tmp_path, transport=httpx.MockTransport(reply))
+    items = await IntelFetcher(IntelConfig(), **options).fetch()
+    assert Counter(calls) == Counter(["map", *offices])
+    assert {i.title for i in items} == {"東京", "大阪", "名古屋", "札幌", "福岡"}
+    calls.clear()
+    await IntelFetcher(IntelConfig(weather_scope="national"), **options).fetch()
+    assert len(calls) == 57 and "471000" in calls
+
+
+@pytest.mark.parametrize(("name", "code", "label"), [
+    ("　札幌 ", "016000", "札幌"), ("北海道", "016000", "北海道"),
+    ("愛知県", "230000", "愛知"), ("横浜市", "140000", "横浜"),
+    ("那覇", "471000", "那覇"), ("宗谷", "011000", "宗谷"),
+    ("鹿児島", "460100", "鹿児島"), ("京都府", "260000", "京都"),
+])
+def test_resolve_weather_area(name, code, label):
+    assert resolve_weather_area(name) == (code, label)
+
+
+@pytest.mark.parametrize("name", ["", "　", "東京\n", "静\x00岡", "../大阪", "火星"])
+def test_invalid_weather_area(name):
+    with pytest.raises(ValueError):
+        resolve_weather_area(name)
+
+
+async def test_weather_area_bypasses_cache(tmp_path):
+    calls = []
+
+    def reply(request):
+        calls.append(str(request.url))
+        if len(calls) > 2:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"targetArea": "神奈川県", "text": "今日は晴れ。"})
+
+    fetcher = IntelFetcher(IntelConfig(), cache_dir=tmp_path, transport=httpx.MockTransport(reply))
+    item = await fetcher.fetch_weather_area("横浜")
+    assert item.title == "横浜" and item.summary == "今日は晴れ。"
+    fetcher.mark_read(item)
+    assert (await fetcher.fetch_weather_area("横浜")).source_hash == item.source_hash
+    assert await fetcher.fetch_weather_area("横浜") is None
+    assert calls == ["https://www.jma.go.jp/bosai/forecast/data/overview_forecast/140000.json"] * 3
