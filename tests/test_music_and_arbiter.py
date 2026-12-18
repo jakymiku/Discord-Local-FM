@@ -631,3 +631,11 @@ async def test_native_cleanup(native, failure, monkeypatch):
     assert worker.arbiter.state.active_gpu_slot == GpuSlot.IDLE
     for folder in ("tracks", "lyrics"):
         assert not list((native.data / folder).iterdir())
+
+
+def test_recommended_yue2_reserve():
+    from discord_local_fm.config import recommended_yue2_reserve_sec
+
+    assert recommended_yue2_reserve_sec(18, 48, 90) == 74.25
+    assert recommended_yue2_reserve_sec(1, 1, 30) == 5
+    assert recommended_yue2_reserve_sec(600, 600, 600) == 300

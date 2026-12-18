@@ -171,7 +171,7 @@ class Engines:
 
 
 def resolve_engines(config: AppConfig, *, environ: Mapping[str, str] | None = None) -> Engines:
-    """Select explicit environment > ACE config > trusted bundle, never CWD.
+    """Select explicit environment > config > trusted bundle, never CWD.
 
     A present but broken override must not silently select a different binary.
     Without a bundle the existing TTS adapter can use the current interpreter.
@@ -181,9 +181,16 @@ def resolve_engines(config: AppConfig, *, environ: Mapping[str, str] | None = No
     polystrata = config.llm.backend == "polystrata"
     bundled_llm = not polystrata and env.get("DLFM_LLM_EXTERNAL_CPU") != "1"
     choices: dict[str, tuple[str, bool]] = {}
+    configured = {
+        "ffmpeg": config.gpu.ffmpeg_bin,
+        "irodori_infer": config.tts.irodori_infer_py,
+        "irodori_python": config.tts.irodori_python,
+    }
     for name, (variable, _) in _TOOLS.items():
         if variable in env:
             choices[name] = (env[variable], False)
+        elif configured.get(name) is not None:
+            choices[name] = (str(configured[name]), False)
         elif name == "acemusic" and config.gpu.acemusic_bin != "acemusic":
             choices[name] = (config.gpu.acemusic_bin, False)
         elif "DLFM_ENGINES_DIR" in env and (name != "llm" or bundled_llm):

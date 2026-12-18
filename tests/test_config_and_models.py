@@ -49,3 +49,41 @@ class TestConfigAndController(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_settings_roundtrip(tmp_path):
+    import pytest
+
+    from discord_local_fm.config import DiscordConfig, GuildEntry, save_app_config
+
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[gpu]\nffmpeg_bin="bin/f.exe"\n[tts]\nirodori_python="py.exe"\n'
+        'irodori_infer_py="infer.py"\n', encoding="utf8"
+    )
+    cfg = load_app_config(path)
+    assert cfg.gpu.ffmpeg_bin == tmp_path / "bin/f.exe"
+    assert cfg.tts.irodori_python == tmp_path / "py.exe"
+    assert cfg.tts.irodori_infer_py == tmp_path / "infer.py"
+    ctrl = RadioController(cfg, {})
+    ctrl.select_guild(42, '音楽 "FM"')
+    ctrl.add_guild(43, "友人")
+    ctrl.add_admin_user(2**64 - 1)
+    ctrl.set_idle_disconnect(0)
+    cfg.tts.full_cfg_scale_speaker = None
+    cfg.mcp.auth_token = "private"
+    save_app_config(cfg, path)
+    raw = path.read_text(encoding="utf8")
+    assert raw.count("[[discord.guilds]]") == 2 and "private" not in raw
+    assert cfg.mcp.auth_token == "private"
+    cfg.mcp.auth_token = ""
+    assert load_app_config(path) == cfg
+    for invalid in (0, -1, 2**64):
+        with pytest.raises(ValueError):
+            DiscordConfig(admin_user_ids=[invalid])
+        with pytest.raises(ValueError):
+            GuildEntry(id=invalid, name="X")
+    with pytest.raises(ValueError):
+        DiscordConfig(idle_disconnect_sec=3601)
+    assert ctrl.remove_guild(42) and cfg.discord.guild_id == 0
+    assert ctrl.remove_admin_user(2**64 - 1)

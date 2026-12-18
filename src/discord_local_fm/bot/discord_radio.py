@@ -83,6 +83,8 @@ class RadioBot(discord.Client):
         self._prebake = prebake
         self._bake: asyncio.Task[None] | None = None
         self.bake_status = "未実行"
+        self._idle_task: asyncio.Task[None] | None = None
+        self.controller.idle_timeout_changed = self._reset_idle_timer
         self._voice_lock = asyncio.Lock()
         self._voice: discord.VoiceClient | None = None
         self._channel_id: int | None = None
@@ -100,8 +102,11 @@ class RadioBot(discord.Client):
         if interaction.guild is None or not await self.tree.interaction_check(interaction):
             return False
         channel = getattr(getattr(interaction.user, "voice", None), "channel", None)
-        if not listener and not interaction.permissions.manage_guild:
-            await reply(interaction, "この操作にはサーバー管理権限が必要です。")
+        if not listener and not (
+            interaction.permissions.manage_guild
+            or interaction.user.id in self.controller.config.discord.admin_user_ids
+        ):
+            await reply(interaction, "この操作にはサーバー管理権限またはホスト登録が必要です。")
         elif (
             channel is None
             or channel.guild.id != self.scope.id
@@ -162,7 +167,47 @@ class RadioBot(discord.Client):
                 self._voice = voice
                 self._channel_id = channel.id
                 self._player = asyncio.create_task(self._stream(voice))
+                self._refresh_idle_timer()
         await reply(interaction, "放送を開始しました。" if joining else "放送を終了しました。")
+
+    @staticmethod
+    def _human_listener_count(channel) -> int:
+        return sum(1 for m in getattr(channel, "members", ()) if not getattr(m, "bot", False))
+
+    def _reset_idle_timer(self) -> None:
+        if self._idle_task:
+            self._idle_task.cancel()
+            self._idle_task = None
+        self._refresh_idle_timer()
+
+    def _refresh_idle_timer(self) -> None:
+        voice = self._voice
+        delay = self.controller.config.discord.idle_disconnect_sec
+        if not delay or not voice or not voice.is_connected() or self._human_listener_count(
+            voice.channel
+        ):
+            if self._idle_task:
+                self._idle_task.cancel()
+                self._idle_task = None
+        elif not self._idle_task or self._idle_task.done():
+            self._idle_task = asyncio.create_task(self._disconnect_when_idle(voice, delay))
+
+    async def _disconnect_when_idle(self, voice: discord.VoiceClient, delay: int) -> None:
+        try:
+            await asyncio.sleep(delay)
+            async with self._voice_lock:
+                if (
+                    voice is self._voice and voice.is_connected()
+                    and self.controller.config.discord.idle_disconnect_sec == delay
+                    and not self._human_listener_count(voice.channel)
+                ):
+                    await self._detach()
+                    log.info("Disconnected after %s seconds without listeners", delay)
+        except discord.DiscordException:
+            log.exception("Idle disconnect failed")
+        finally:
+            if self._idle_task is asyncio.current_task():
+                self._idle_task = None
 
     async def on_voice_state_update(self, member, before, after) -> None:
         # Never keep broadcasting into a different VC after the bot is moved.
@@ -174,6 +219,10 @@ class RadioBot(discord.Client):
                     and after.channel != before.channel
                 ):
                     await self._detach()
+        elif self._channel_id is not None and self._channel_id in (
+            getattr(before.channel, "id", None), getattr(after.channel, "id", None)
+        ):
+            self._refresh_idle_timer()
 
     def _skip(self) -> bool:
         done = self._finished
@@ -275,6 +324,10 @@ class RadioBot(discord.Client):
         voice, self._voice = self._voice, None
         player, self._player = self._player, None
         self._channel_id = None
+        idle, self._idle_task = self._idle_task, None
+        if idle and idle is not asyncio.current_task():
+            idle.cancel()
+            await asyncio.gather(idle, return_exceptions=True)
         if player:
             player.cancel()
         if voice:
@@ -312,6 +365,7 @@ class RadioBot(discord.Client):
         return True
 
     async def close(self) -> None:
+        self.controller.idle_timeout_changed = None
         self.controller.set_skip_handler(None)
         if self._bake:
             self._bake.cancel()

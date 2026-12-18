@@ -60,6 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compare-music", action="store_true", help="Render a short ACE/YuE2 comparison locally"
     )
+    parser.add_argument("--launcher", action="store_true", help="Open the Discord FM launcher")
     parser.add_argument("--discord", action="store_true", help="Enable the configured Discord bot")
     parser.add_argument(
         "--mcp", action="store_true", help="Enable the configured local MCP service"
@@ -178,6 +179,7 @@ async def _run_station(
             RadioApp(
                 station.controller,
                 live=True,
+                config_path=cfg_path,
                 prebake=station.prebake,
                 list_shows=station.list_shows,
                 spectrum=spectrum.render_colored if spectrum is not None else None,
@@ -192,6 +194,8 @@ def main(argv: list[str] | None = None) -> int:
     check_count = sum(
         (args.check, args.check_models, args.check_engines, args.smoke, args.compare_music)
     )
+    if args.launcher and (check_count or args.headless):
+        parser.error('Launcher requires interactive mode without checks')
     if check_count > 1 or (check_count and (args.discord or args.mcp)):
         parser.error("Choose one check or smoke mode, without Discord/MCP")
     data_dir = args.data_dir or Path("data")
@@ -209,6 +213,15 @@ def main(argv: list[str] | None = None) -> int:
         # Do not echo parsed settings or embedded secrets in validation errors.
         print(f"Invalid or missing configuration: {cfg_path} / {djs_path}", file=sys.stderr)
         return 2
+
+    if args.config is None:
+        cfg_path = Path("config.toml")
+    if args.launcher:
+        from discord_local_fm.tui.app import LauncherApp
+
+        if not LauncherApp(RadioController(cfg, djs), config_path=cfg_path).run():
+            return 0
+        args.discord = True
 
     if args.check_models:
         invalid = False
@@ -262,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
                         data_dir=data_dir,
                         enable_discord=args.discord,
                         enable_mcp=args.mcp,
-                        with_tui=cfg.ui.default_tui and not args.headless,
+                        with_tui=args.launcher or (cfg.ui.default_tui and not args.headless),
                     )
                 )
         except KeyboardInterrupt:

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import tomllib
 from pathlib import Path, PureWindowsPath
-from typing import Literal
+from tempfile import NamedTemporaryFile
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
@@ -15,9 +17,17 @@ class UiConfig(BaseModel):
     default_tui: bool = True
 
 
+class GuildEntry(BaseModel):
+    id: int = Field(gt=0, lt=2**64)
+    name: str = Field(min_length=1, max_length=80)
+
+
 class DiscordConfig(BaseModel):
+    guilds: list[GuildEntry] = Field(default_factory=list)
+    admin_user_ids: list[Annotated[int, Field(gt=0, lt=2**64)]] = Field(default_factory=list)
+    idle_disconnect_sec: int = Field(default=60, ge=0, le=3600)
     default_volume_percent: int = Field(default=70, ge=10, le=150)
-    guild_id: int = 0
+    guild_id: int = Field(default=0, ge=0, lt=2**64)
     default_track_duration: int = Field(default=165, ge=30, le=600)
     news_interval_tracks: int = Field(default=3, ge=1, le=20)
 
@@ -30,7 +40,17 @@ class McpConfig(BaseModel):
     auth_token: str = ""
 
 
+def recommended_yue2_reserve_sec(
+    ace_sec_per_min: float, yue2_sec_per_min: float, duration_sec: int
+) -> float:
+    """Advisory 75% generation budget, bounded to the configurable live reserve."""
+    return min(300.0, max(5.0, (ace_sec_per_min + yue2_sec_per_min) * duration_sec / 60 * 0.75))
+
+
 class GpuConfig(BaseModel):
+    ffmpeg_bin: Path | None = None
+    ace_estimated_sec_per_min: float = Field(default=18.0, ge=1.0, le=600.0)
+    yue2_estimated_sec_per_min: float = Field(default=48.0, ge=1.0, le=600.0)
     acemusic_bin: str = "acemusic"
     acemusic_backend: Literal["auto", "acemusic_cli", "am_server"] = "auto"
     acemusic_device: str | None = None
@@ -64,6 +84,8 @@ class LlmConfig(BaseModel):
 
 
 class TtsConfig(BaseModel):
+    irodori_infer_py: Path | None = None
+    irodori_python: Path | None = None
     full_checkpoint: str = "Aratako/Irodori-TTS-v5-Small"
     turbo_checkpoint: str = "Aratako/Irodori-TTS-v5-Small-MF"
     full_checkpoint_path: Path | None = None
@@ -131,6 +153,10 @@ def check_model_reference(path: Path, *, directory: bool = False) -> Path:
 def load_app_config(path: Path) -> AppConfig:
     with path.open("rb") as f:
         raw = tomllib.load(f)
+    # TOML has no null; omission restores the numeric default.
+    tts = raw.get("tts")
+    if isinstance(tts, dict) and tts.get("full_cfg_scale_speaker") == "off":
+        tts["full_cfg_scale_speaker"] = None
     batch = raw.get("batch")
     if isinstance(batch, dict) and (profile := batch.get("profile", "balanced")) != "custom":
         preset = BatchSettings.from_profile(BatchProfile(profile))
@@ -143,7 +169,14 @@ def load_app_config(path: Path) -> AppConfig:
             batch["profile"] = "custom"
     config = AppConfig.model_validate(raw)
     # The same config works regardless of the process working directory.
-    for section, field in (*MODEL_REFERENCE_FIELDS, ("gpu", "yue2_bin"), ("llm", "polystrata_dir")):
+    for section, field in (
+        *MODEL_REFERENCE_FIELDS,
+        ("gpu", "ffmpeg_bin"),
+        ("tts", "irodori_infer_py"),
+        ("tts", "irodori_python"),
+        ("gpu", "yue2_bin"),
+        ("llm", "polystrata_dir"),
+    ):
         owner = getattr(config, section)
         selected = getattr(owner, field)
         if selected is not None:
@@ -158,6 +191,43 @@ def load_app_config(path: Path) -> AppConfig:
         for directory in config.gpu.acemusic_extra_lib_dirs
     ]
     return config
+
+
+def save_app_config(config: AppConfig, path: Path) -> None:
+    """Write the flat settings tables and guild array without runtime credentials."""
+    data = config.model_dump(mode="json", exclude_none=True)
+    data["mcp"]["auth_token"] = ""
+    if config.tts.full_cfg_scale_speaker is None:
+        data["tts"]["full_cfg_scale_speaker"] = "off"
+    guilds = data["discord"].pop("guilds")
+    lines = []
+    for section, values in data.items():
+        lines.append(f"[{section}]")
+        for key, value in values.items():
+            # Scalars and homogeneous scalar lists share JSON's basic string syntax.
+            literal = json.dumps(value, ensure_ascii=False, allow_nan=False)
+            lines.append(f"{key} = {literal}")
+        lines.append("")
+        if section == "discord":
+            for guild in guilds:
+                lines.extend(
+                    [
+                        "[[discord.guilds]]",
+                        f"id = {guild['id']}",
+                        f"name = {json.dumps(guild['name'], ensure_ascii=False)}",
+                        "",
+                    ]
+                )
+    content = "\n".join(lines).replace("\x7f", r"\u007f")
+    tmp = NamedTemporaryFile(dir=path.parent, delete=False)
+    staged = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(content.encode("utf-8"))
+        load_app_config(staged)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def load_dj_personas(path: Path) -> dict[str, DJPersona]:

@@ -8,8 +8,9 @@ from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Literal
 
-from discord_local_fm.config import AppConfig
+from discord_local_fm.config import AppConfig, GuildEntry, recommended_yue2_reserve_sec
 from discord_local_fm.core.gpu_arbiter import GpuArbiter
 from discord_local_fm.core.intel_fetcher import resolve_weather_area
 from discord_local_fm.core.mixer import resolve_audio_path
@@ -80,6 +81,91 @@ class RadioController:
         self._played_tracks: deque[tuple[Path, str]] = deque(maxlen=10)
         self._skip_handler: Callable[[], bool] | None = None
         self._news_handler: Callable[..., None] | None = None
+
+        self.idle_timeout_changed: Callable[[], None] | None = None
+
+    def set_idle_disconnect(self, seconds: int) -> int:
+        if type(seconds) is not int or not 0 <= seconds <= 3600:
+            raise ValueError("Invalid idle timeout")
+        self.config.discord.idle_disconnect_sec = seconds
+        if self.idle_timeout_changed:
+            self.idle_timeout_changed()
+        return seconds
+
+    def set_default_volume(self, percent: int) -> int:
+        self.config.discord.default_volume_percent = self.set_volume(percent)
+        return percent
+
+    def set_intel_enabled(self, enabled: bool) -> bool:
+        self.config.intel.enabled = enabled
+        return enabled
+
+    def set_yue2_policy(self, policy: Literal["alternate", "always", "vocals_only"]) -> str:
+        if policy not in ("alternate", "always", "vocals_only"):
+            raise ValueError("Invalid YuE2 policy")
+        self.config.gpu.yue2_policy = policy
+        return policy
+
+    def apply_yue2_reserve(self) -> float:
+        gpu = self.config.gpu
+        gpu.yue2_live_reserve_sec = recommended_yue2_reserve_sec(
+            gpu.ace_estimated_sec_per_min, gpu.yue2_estimated_sec_per_min,
+            self.config.discord.default_track_duration,
+        )
+        return gpu.yue2_live_reserve_sec
+
+    def set_yue2_live(self, enabled: bool) -> bool:
+        self.config.gpu.yue2_live = enabled
+        return enabled
+
+    @staticmethod
+    def _check_id(value: int) -> None:
+        if type(value) is not int or not 0 < value < 2**64:
+            raise ValueError("Invalid Discord ID")
+
+    def select_guild(self, guild_id: int, name: str | None = None) -> int:
+        self._check_id(guild_id)
+        if name is not None:
+            self.add_guild(guild_id, name)
+        self.config.discord.guild_id = guild_id
+        return guild_id
+
+    def add_guild(self, guild_id: int, name: str) -> GuildEntry:
+        self._check_id(guild_id)
+        entry = GuildEntry(id=guild_id, name=name.strip())
+        guilds = self.config.discord.guilds
+        for index, current in enumerate(guilds):
+            if current.id == guild_id:
+                guilds[index] = entry
+                break
+        else:
+            guilds.append(entry)
+        return entry
+
+    def remove_guild(self, guild_id: int) -> bool:
+        self._check_id(guild_id)
+        cfg = self.config.discord
+        before = len(cfg.guilds)
+        cfg.guilds = [g for g in cfg.guilds if g.id != guild_id]
+        if cfg.guild_id == guild_id:
+            cfg.guild_id = 0
+            return True
+        return len(cfg.guilds) != before
+
+    def add_admin_user(self, user_id: int) -> int:
+        self._check_id(user_id)
+        users = self.config.discord.admin_user_ids
+        if user_id not in users:
+            users.append(user_id)
+        return user_id
+
+    def remove_admin_user(self, user_id: int) -> bool:
+        self._check_id(user_id)
+        users = self.config.discord.admin_user_ids
+        if user_id not in users:
+            return False
+        users[:] = [uid for uid in users if uid != user_id]
+        return True
 
     def record_played_track(self, audio_path: Path, title: str) -> None:
         if self._played_tracks and self._played_tracks[0][0] == audio_path:

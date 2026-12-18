@@ -135,3 +135,48 @@ async def test_spectrum_toggle(controller):
         assert not spectrum.display
         await pilot.press("s")
         assert spectrum.display
+
+
+async def test_settings_and_volume(controller, tmp_path):
+    from discord_local_fm.config import load_app_config
+    from discord_local_fm.tui.app import SettingsDialog
+
+    path = tmp_path / "config.toml"
+    controller.select_guild(1, "A")
+    controller.add_guild(2, "B")
+    app = RadioApp(controller, config_path=path, live=True)
+    async with app.run_test() as pilot:
+        await pilot.press("+")
+        assert controller.state.volume_percent == 80
+        await pilot.press("-", "c")
+        assert controller.state.volume_percent == 70
+        assert isinstance(app.screen, SettingsDialog)
+        await pilot.press("enter", "down", "enter", "escape")
+        assert load_app_config(path).discord.guild_id == 2
+        await pilot.press("down", "enter", "enter", "3", "1", "enter", "escape")
+        assert load_app_config(path).discord.admin_user_ids == [31]
+        await pilot.press("down", "enter")
+        assert load_app_config(path).intel.enabled
+        await pilot.press("down", "enter", "down", "enter", "down", "enter")
+        await pilot.press("down", "enter", "enter", "down", "enter", "down", "down", "enter")
+        await pilot.press("escape")
+        saved = load_app_config(path)
+        assert saved.gpu.yue2_live and saved.gpu.yue2_policy == "vocals_only"
+        assert saved.discord.idle_disconnect_sec == 30
+        assert saved.discord.default_volume_percent == 85
+        status = str(app.query_one("#status", Static).render())
+        assert "音量 85%" in status and "情報 ON" in status
+        assert "サーバー A" in status and "次回サーバー B" in status
+
+
+async def test_launcher_navigation(controller, tmp_path):
+    from discord_local_fm.tui.app import GuildDialog, LauncherApp
+
+    app = LauncherApp(controller, config_path=tmp_path / "config.toml")
+    async with app.run_test() as pilot:
+        await pilot.press("down", "enter")
+        assert isinstance(app.screen, GuildDialog)
+        await pilot.press("enter", "4", "2", "enter", "a", "enter", "escape")
+        assert controller.config.discord.guild_id == 42
+        await pilot.press("up", "enter")
+    assert app.return_value is True

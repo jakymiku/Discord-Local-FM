@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from uuid import uuid4
 
 from rich.text import Text
@@ -15,6 +16,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
+from discord_local_fm.config import recommended_yue2_reserve_sec, save_app_config
 from discord_local_fm.core.controller import RadioController
 from discord_local_fm.core.models import (
     BatchProfile,
@@ -91,7 +93,7 @@ class ChoiceDialog(ModalScreen[str | None]):
 
 
 class RadioApp(App[None]):
-    """Local preview only; no worker, network client or audio output is started."""
+    """Shared dashboard for local preview and live services."""
 
     TITLE = "Discord Local FM"
     BINDINGS = [
@@ -107,6 +109,9 @@ class RadioApp(App[None]):
         ("p", "prebake", "作り置き"),
         ("l", "shows", "保存番組"),
         ("s", "spectrum_toggle", "スペクトラム"),
+        ("plus,equals", "volume(10)", "音量＋"),
+        ("minus", "volume(-10)", "音量－"),
+        ("c", "settings", "設定"),
         ("q", "quit", "終了"),
     ]
     CSS = """
@@ -143,12 +148,16 @@ class RadioApp(App[None]):
         controller: RadioController,
         *,
         live: bool = False,
+        config_path: Path | None = None,
         prebake: Callable[[int], Awaitable[ShowManifest]] | None = None,
         list_shows: Callable[[], list[ShowManifest]] | None = None,
         spectrum: Callable[[], str | Text] | None = None,
     ) -> None:
         super().__init__()
         self.live = live
+        self._startup_guild_id = controller.config.discord.guild_id
+        self._startup_label = _guild_label(controller)
+        self.config_path = config_path
         self.prebake = prebake
         self.list_shows = list_shows
         self.spectrum = spectrum
@@ -174,10 +183,15 @@ class RadioApp(App[None]):
             yield OptionList(id="controls")
         yield Static(
             "←→ 移動  ↑↓ 選択  Enter 決定  a 曲追加  d DJ  b バッチ  g ゲーム"
-            "  p 作り置き  l 保存番組  q 終了",
+            "  p 作り置き  l 保存番組  c 設定  +/- 音量  s ビジュアライザ  q 終了",
             id="keys",
         )
-        yield Static("キューと設定の変更は終了時に消えます。", id="notice")
+        yield Static(
+            "設定画面の変更は自動保存されます。"
+            if self.config_path
+            else "キューと設定の変更は終了時に消えます。",
+            id="notice",
+        )
 
     def on_mount(self) -> None:
         self.query_one("#controls", OptionList).border_title = "切り替え"
@@ -231,10 +245,15 @@ class RadioApp(App[None]):
         tts = "未実行" if state.last_tts_mode == "none" else state.last_tts_mode
         if state.last_tts_rtf is not None:
             tts += f" (RTF {state.last_tts_rtf:.2f})"
+        target = _guild_label(self.controller)
+        if self.live and self._startup_guild_id != self.controller.config.discord.guild_id:
+            target = f"{self._startup_label}   次回サーバー {target}"
         self.query_one("#status", Static).update(
             f"モード {MODES[state.mode]}   GPU {SLOTS[state.active_gpu_slot]}   TTS {tts}"
             f"   バッチ {BATCH_NAMES[state.batch.profile]} {state.batch.tracks_per_batch}曲"
             f"・{state.batch.announcements_per_batch}本"
+            f"\n音量 {state.volume_percent}%   情報 {_on_off(self.controller.config.intel.enabled)}"
+            f"   サーバー {target}"
         )
         self.query_one("#station", Static).update(
             f"DJ    {dj.name if dj else '未設定'}\n曲調  {state.current_mood}"
@@ -260,6 +279,16 @@ class RadioApp(App[None]):
             mark = "●" if dj_id == state.active_dj_id else "○"
             controls.add_option(Option(Text(f"{mark} DJ  {persona.name}"), id=f"dj:{dj_id}"))
         controls.highlighted = index or 0
+
+    def action_volume(self, delta: int) -> None:
+        self.controller.set_volume(delta=delta)
+        self._sync_controls()
+
+    def action_settings(self) -> None:
+        self.push_screen(
+            SettingsDialog(self.controller, self.config_path, live=self.live),
+            lambda _: self._sync_controls(),
+        )
 
     def action_focus_queue(self) -> None:
         self.query_one("#queue").focus()
@@ -416,3 +445,288 @@ class RadioApp(App[None]):
             return
         self._sync_queue()
         self.action_focus_queue()
+
+
+def _on_off(enabled: bool) -> str:
+    return "ON" if enabled else "OFF"
+
+
+def _guild_label(controller: RadioController) -> str:
+    cfg = controller.config.discord
+    for guild in cfg.guilds:
+        if guild.id == cfg.guild_id:
+            return f"{guild.name} ({guild.id})"
+    return str(cfg.guild_id or "未設定")
+
+
+class RegistrationDialog(ModalScreen[tuple[int, str] | None]):
+    BINDINGS = [("escape", "dismiss", "戻る")]
+    DEFAULT_CSS = """
+    RegistrationDialog { align: center middle; }
+    RegistrationDialog Vertical {
+        width: 60; max-width: 98%; height: auto; padding: 1;
+        background: #15222f; border: round #82e1c5;
+    }
+    """
+
+    def __init__(self, guild: bool):
+        super().__init__()
+        self.guild = guild
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("サーバー登録・切替" if self.guild else "ホスト管理者の登録")
+            yield Input(
+                placeholder="サーバーID" if self.guild else "ユーザーID",
+                id="discord-id",
+                max_length=20,
+            )
+            if self.guild:
+                yield Input(placeholder="サーバー名", id="guild-name", max_length=80)
+            yield Static("Enter 次へ・登録    Esc キャンセル", id="hint")
+
+    @on(Input.Submitted)
+    def submit(self, event: Input.Submitted) -> None:
+        value = self.query_one("#discord-id", Input).value.strip()
+        if not value.isdecimal() or not 0 < int(value) < 2**64:
+            self.query_one("#hint", Static).update("正しい Discord ID を入力してください")
+            self.query_one("#discord-id").focus()
+            return
+        name = ""
+        if self.guild:
+            field = self.query_one("#guild-name", Input)
+            name = field.value.strip()
+            if not name:
+                field.focus()
+                return
+        self.dismiss((int(value), name))
+
+
+class ConfigDialog(ModalScreen[None]):
+    BINDINGS = [("escape", "dismiss", "戻る")]
+    DEFAULT_CSS = """
+    ConfigDialog { align: center middle; background: black 60%; }
+    ConfigDialog Vertical {
+        width: 82; max-width: 98%; height: 20; max-height: 98%;
+        padding: 1; border: round #82e1c5; background: #15222f;
+    }
+    ConfigDialog OptionList { width: 1fr; height: 1fr; }
+    """
+    heading = "放送設定"
+
+    def __init__(
+        self, controller: RadioController, config_path: Path | None = None, *, live: bool = False
+    ):
+        super().__init__()
+        self.controller = controller
+        self.config_path = config_path
+        self.live = live
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(self.heading)
+            yield OptionList()
+            yield Static("↑↓ 選択    Enter 変更    Esc 戻る", id="feedback", markup=False)
+
+    def options(self) -> list[tuple[str, str]]:
+        raise NotImplementedError
+
+    def on_mount(self) -> None:
+        self.reload_menu()
+        self.query_one(OptionList).focus()
+
+    def reload_menu(self, result=None) -> None:
+        menu = self.query_one(OptionList)
+        index = menu.highlighted or 0
+        menu.clear_options().add_options(
+            Option(Text(label), id=key) for key, label in self.options()
+        )
+        menu.highlighted = min(index, menu.option_count - 1)
+
+    def save(self, *, switched: bool = False) -> None:
+        self.reload_menu()
+        feedback = self.query_one("#feedback", Static)
+        if self.config_path is None:
+            feedback.update("このセッションのみ変更しました。Esc 戻る")
+            return
+        try:
+            save_app_config(self.controller.config, self.config_path)
+        except (OSError, ValueError):
+            feedback.update("保存失敗。変更はメモリ上のみ有効です。")
+            return
+        message = "保存しました。"
+        if switched and self.live:
+            message += "次回再起動で新サーバーに接続します"
+            self.notify(message)
+        feedback.update(message + "    Esc 戻る")
+
+
+class GuildDialog(ConfigDialog):
+    heading = "接続サーバー    ● 選択中"
+
+    def options(self):
+        cfg = self.controller.config.discord
+        names = {g.id: g.name for g in cfg.guilds}
+        if cfg.guild_id:
+            names.setdefault(cfg.guild_id, "現在のサーバー")
+        return (
+            [
+                (str(uid), f"{'●' if uid == cfg.guild_id else '○'} {name} ({uid})")
+                for uid, name in names.items()
+            ]
+            + [("add", "＋ 新規登録・名前更新")]
+            + [(f"remove:{uid}", f"削除  {name} ({uid})") for uid, name in names.items()]
+        )
+
+    @on(OptionList.OptionSelected)
+    def choose(self, event: OptionList.OptionSelected) -> None:
+        key = event.option_id
+        if key == "add":
+            self.app.push_screen(RegistrationDialog(True), self.register)
+        elif key.startswith("remove:"):
+            self.controller.remove_guild(int(key.split(":")[1]))
+            self.save()
+        else:
+            self.register((int(key), ""))
+
+    def register(self, result) -> None:
+        if result:
+            uid, name = result
+            changed = uid != self.controller.config.discord.guild_id
+            self.controller.select_guild(uid, name or None)
+            self.save(switched=changed)
+
+
+class AdminDialog(ConfigDialog):
+    heading = "ホスト管理者    登録すると放送の管理操作が可能になります"
+
+    def options(self):
+        return [("add", "＋ ユーザーID を登録")] + [
+            (str(uid), f"削除  {uid}") for uid in self.controller.config.discord.admin_user_ids
+        ]
+
+    @on(OptionList.OptionSelected)
+    def choose(self, event: OptionList.OptionSelected) -> None:
+        if event.option_id == "add":
+            self.app.push_screen(RegistrationDialog(False), self.register)
+        else:
+            self.controller.remove_admin_user(int(event.option_id))
+            self.save()
+
+    def register(self, result) -> None:
+        if result:
+            self.controller.add_admin_user(result[0])
+            self.save()
+
+
+class SettingsDialog(ConfigDialog):
+    def options(self):
+        cfg = self.controller.config
+        gpu, discord = cfg.gpu, cfg.discord
+        idle = discord.idle_disconnect_sec
+        estimate = recommended_yue2_reserve_sec(
+            gpu.ace_estimated_sec_per_min,
+            gpu.yue2_estimated_sec_per_min,
+            discord.default_track_duration,
+        )
+        return [
+            ("guild", f"接続サーバー  {_guild_label(self.controller)}"),
+            ("admin", f"ホスト管理者  {len(discord.admin_user_ids)}人"),
+            ("intel", f"ニュース・天気・交通  {_on_off(cfg.intel.enabled)}"),
+            (
+                "live",
+                f"YuE2 ライブ使用  {_on_off(gpu.yue2_live)}"
+                + ("" if gpu.yue2_enabled else "（本体無効）"),
+            ),
+            ("policy", f"YuE2 ポリシー  {gpu.yue2_policy}"),
+            ("idle", f"無人 VC 自動退出  {str(idle) + '秒' if idle else '無効'}"),
+            ("volume", f"初期音量  {discord.default_volume_percent}%"),
+            ("estimate", f"YuE2 予備時間 {gpu.yue2_live_reserve_sec:g}秒 ／ 推奨 {estimate:.1f}秒"),
+        ]
+
+    @on(OptionList.OptionSelected)
+    def choose(self, event: OptionList.OptionSelected) -> None:
+        key = event.option_id
+        ctrl = self.controller
+        if key in ("guild", "admin"):
+            dialog = GuildDialog if key == "guild" else AdminDialog
+            self.app.push_screen(dialog(ctrl, self.config_path, live=self.live), self.reload_menu)
+            return
+        if key == "intel":
+            ctrl.set_intel_enabled(not ctrl.config.intel.enabled)
+        elif key == "live":
+            ctrl.set_yue2_live(not ctrl.config.gpu.yue2_live)
+        else:
+            if key == "policy":
+                choices = [(p, p) for p in ("alternate", "vocals_only", "always")]
+            elif key == "idle":
+                choices = [(str(n), f"{n}秒" if n else "無効") for n in (30, 60, 180, 0)]
+            elif key == "volume":
+                choices = [(str(n), f"{n}%") for n in (50, 70, 85, 100)]
+            else:
+                choices = [("apply", "推奨値を適用")]
+            self.app.push_screen(
+                ChoiceDialog(event.option.prompt.plain, choices),
+                lambda value: self.apply_choice(key, value),
+            )
+            return
+        self.save()
+
+    def apply_choice(self, key, value):
+        if value is None:
+            return
+        if key == "policy":
+            self.controller.set_yue2_policy(value)
+        elif key == "idle":
+            self.controller.set_idle_disconnect(int(value))
+        elif key == "volume":
+            self.controller.set_default_volume(int(value))
+        else:
+            self.controller.apply_yue2_reserve()
+        self.save()
+
+
+class LauncherApp(App[bool]):
+    TITLE = "Discord Local FM"
+    CSS = (
+        RadioApp.CSS
+        + """
+    LauncherApp Screen { align: center middle; }
+    #launcher { width: 78; max-width: 98%; height: 16; max-height: 98%; }
+    """
+    )
+
+    def __init__(self, controller: RadioController, config_path: Path | None = None):
+        super().__init__()
+        self.controller = controller
+        self.config_path = config_path
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="launcher"):
+            yield Static("Discord Local FM    ／    開局メニュー", id="banner")
+            yield OptionList(
+                Option(Text(""), id="start"),
+                Option("⇄ 接続サーバーを切り替え・登録", id="guild"),
+                Option("★ ホスト管理者 ID を登録・管理", id="admin"),
+                Option("⚙ 放送設定を変更（音量・ニュース・YuE2・自動退出）", id="settings"),
+                Option("✕ 終了", id="quit"),
+                id="launch-menu",
+            )
+            yield Static("↑↓ 選択    Enter 決定    Esc 戻る", id="keys")
+
+    def on_mount(self):
+        self.refresh_target()
+        self.query_one(OptionList).focus()
+
+    def refresh_target(self, result=None):
+        label = f"▶ Discord FM を開局（{_guild_label(self.controller)}）"
+        self.query_one(OptionList).replace_option_prompt("start", Text(label))
+
+    @on(OptionList.OptionSelected, "#launch-menu")
+    def launch(self, event: OptionList.OptionSelected):
+        key = event.option_id
+        if key in ("start", "quit"):
+            self.exit(key == "start")
+        else:
+            dialog = {"guild": GuildDialog, "admin": AdminDialog, "settings": SettingsDialog}[key]
+            self.push_screen(dialog(self.controller, self.config_path), self.refresh_target)

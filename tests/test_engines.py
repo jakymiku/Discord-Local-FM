@@ -229,3 +229,18 @@ def test_native_polystrata_probe_and_activation(tmp_path):
     assert engines.report()["llm"] == "invalid"
     server.unlink()
     assert engines.report()["llm"] == "missing"
+
+
+def test_toml_paths_and_explicit_overrides(bundle, tmp_path):
+    path = bundle / "config.toml"
+    path.write_text(
+        '[gpu]\nffmpeg_bin="ffmpeg/ffmpeg.exe"\n[tts]\n'
+        'irodori_infer_py="irodori/infer.py"\n'
+        'irodori_python="irodori/.venv/Scripts/python.exe"\n', encoding="utf8"
+    )
+    config = load_app_config(path)
+    for name in ("ffmpeg", "irodori_infer", "irodori_python"):
+        key, relative = LAYOUT[name]
+        assert resolve_engines(config, environ={}).require(name) == str(bundle / relative)
+        override = _standin(tmp_path / relative)
+        assert resolve_engines(config, environ={key: override}).require(name) == override

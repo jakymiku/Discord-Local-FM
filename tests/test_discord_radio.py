@@ -409,3 +409,28 @@ async def test_save_no_attachment(station, tmp_path):
     assert "ローカル" in message and str(tmp_path) not in message
     assert "file" not in actor.followup.send.call_args.kwargs
     assert (tmp_path / "favorites" / path.name).stat().st_size == path.stat().st_size
+
+
+async def test_host_and_idle_disconnect(station):
+    bot, ctrl, channel = station.bot, station.ctrl, station.channel
+    actor = station.listener()
+    ctrl.add_admin_user(actor.user.id)
+    channel.members = [actor.user]
+    assert await bot.allowed(actor, joining=True)
+    await bot.change_voice(actor, joining=True)
+    ctrl.remove_admin_user(actor.user.id)
+    assert not await bot.allowed(station.listener())
+    ctrl.set_idle_disconnect(1)
+    inside, outside = NS(channel=channel), NS(channel=None)
+    channel.members = [NS(bot=True)]
+    await bot.on_voice_state_update(actor.user, inside, outside)
+    timer = bot._idle_task
+    assert timer is not None
+    channel.members.append(actor.user)
+    await bot.on_voice_state_update(actor.user, outside, inside)
+    await asyncio.sleep(0)
+    assert timer.cancelled() and bot._idle_task is None and station.voice.connected
+    channel.members.remove(actor.user)
+    await bot.on_voice_state_update(actor.user, inside, outside)
+    await asyncio.wait_for(bot._idle_task, timeout=3)
+    assert not station.voice.connected and bot._idle_task is None

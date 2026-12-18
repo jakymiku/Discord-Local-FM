@@ -48,6 +48,7 @@ async def test_ace_codes_multipart(value):
         (True, True, "fail"),
         (True, True, "cancel"),
         (True, True, "expired"),
+        (True, True, "short"),
     ],
 )
 async def test_hybrid_retains_default_and_fallback(
@@ -59,9 +60,9 @@ async def test_hybrid_retains_default_and_fallback(
     worker = music_worker.MusicWorker(config, GpuArbiter(state), tmp_path)
     marks = []
     ticks = [100.0]
-    if outcome == "expired":
+    if outcome in {"expired", "short"}:
         monkeypatch.setattr(music_worker, "monotonic", lambda: ticks[0])
-        deadline = 101.0
+        deadline = 101.0 if outcome == "expired" else 106.99
     else:
         deadline = None
     comparison_dir = tmp_path / "cache" / "compare" if outcome in {"ok", "fail"} else None
@@ -78,7 +79,7 @@ async def test_hybrid_retains_default_and_fallback(
 
     async def yue(config, env, port, codes, caption, lyrics, seed, output, *, transport):
         assert state.active_gpu_slot == GpuSlot.MUSIC and marks == ["ace_exited"]
-        assert outcome != "expired"
+        assert outcome not in {"expired", "short"}
         assert codes == "1,2,3"
         output.write_bytes(b"yue2")
         if outcome == "fail":

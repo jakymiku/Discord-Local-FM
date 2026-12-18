@@ -47,6 +47,7 @@ async def test_discord_wires_one_spectrum_only_with_tui(tmp_path, monkeypatch, w
     )
     spectrum = fake_bot.call_args.kwargs["spectrum"]
     if with_tui:
+        assert fake_app.call_args.kwargs["config_path"] == tmp_path / "config.toml"
         assert spectrum is not None
         assert fake_app.call_args.kwargs["spectrum"].__self__ is spectrum
         assert fake_app.call_args.kwargs["list_shows"]() == []

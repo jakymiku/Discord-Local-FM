@@ -145,3 +145,28 @@ def test_shared_controller_mood_news_and_skip_callbacks():
     assert ctrl.trigger_news("rail")
     assert ctrl.set_mood("  雨のジャズ  ", now=True) == "雨のジャズ"
     assert calls == ["rail", "skip"]
+
+
+def test_launcher_uses_local_save_target_and_starts_live(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from discord_local_fm.tui.app import LauncherApp
+
+    monkeypatch.chdir(tmp_path)
+    example = tmp_path / "config.example.toml"
+    example.write_text("[ui]\ndefault_tui = false\n", encoding="utf8")
+
+    def launch(app):
+        assert app.config_path == Path("config.toml")
+        app.controller.select_guild(42, "FM")
+        return True
+
+    station = AsyncMock()
+    monkeypatch.setattr(LauncherApp, "run", launch)
+    monkeypatch.setattr("discord_local_fm.main._run_station", station)
+    assert main(["--launcher", "--djs", str(ROOT / "config/djs.example.toml")]) == 0
+    station.assert_awaited_once()
+    assert station.await_args.args[0].discord.guild_id == 42
+    assert station.await_args.kwargs["enable_discord"]
+    assert station.await_args.kwargs["with_tui"]
+    assert station.await_args.kwargs["cfg_path"] == Path("config.toml")

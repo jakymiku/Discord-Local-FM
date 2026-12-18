@@ -413,7 +413,7 @@ class MusicWorker:
                     ace_elapsed = monotonic() - ace_started
                     yue_elapsed = None
                     remaining = None if yue2_deadline is None else yue2_deadline - monotonic()
-                    if codes and (remaining is None or remaining > 0):
+                    if codes and (remaining is None or remaining >= 5.0):
                         rendered = Path(staging) / "yue2.mp3"
                         yue_started = monotonic()
                         try:
