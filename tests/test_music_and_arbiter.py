@@ -17,6 +17,54 @@ from discord_local_fm.core.models import GpuSlot, LyricsMode, RadioMode, RadioSt
 from discord_local_fm.core.music_worker import MusicWorker
 
 
+@pytest.mark.parametrize("action", ["return", "raise", "nest", "gamemode"])
+async def test_eager_slot_before_first_await(action):
+    arbiter = GpuArbiter(RadioState())
+
+    async def job():
+        if action == "nest":
+            return await arbiter.run(GpuSlot.TTS, lambda: asyncio.sleep(0))
+        if action == "gamemode":
+            arbiter.set_gamemode(True)
+            await asyncio.sleep(0)
+            pytest.fail("Worker was not cancelled")
+        assert arbiter.owns_slot(GpuSlot.LLM)
+        assert arbiter.state.active_gpu_slot == GpuSlot.LLM
+        if action == "raise":
+            raise ValueError("job failed")
+        return 42
+
+    loop = asyncio.get_running_loop()
+    prev = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        async with asyncio.timeout(2):
+            if action == "return":
+                assert await arbiter.run(GpuSlot.LLM, job) == 42
+            elif action == "raise":
+                with pytest.raises(ValueError, match="job failed"):
+                    await arbiter.run(GpuSlot.LLM, job)
+            elif action == "nest":
+                with pytest.raises(RuntimeError, match="GPU slots cannot be nested"):
+                    await arbiter.run(GpuSlot.LLM, job)
+            else:
+                with pytest.raises(GameModeError):
+                    await arbiter.run(GpuSlot.LLM, job)
+        assert arbiter.state.active_gpu_slot == GpuSlot.IDLE
+        assert arbiter._active is None
+    finally:
+        loop.set_task_factory(prev)
+
+
+async def test_lazy_gamemode_cancels_before_worker_starts():
+    arbiter = GpuArbiter(RadioState())
+    asyncio.get_running_loop().call_soon(arbiter.set_gamemode, True)
+    with pytest.raises(GameModeError):
+        await arbiter.run(GpuSlot.LLM, lambda: pytest.fail("Worker started"))
+    assert arbiter.state.active_gpu_slot == GpuSlot.IDLE
+    assert arbiter._active is None
+
+
 async def test_exclusive_slots_include_worker_teardown():
     state = RadioState()
     arbiter = GpuArbiter(state)

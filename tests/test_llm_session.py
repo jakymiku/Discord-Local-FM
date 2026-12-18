@@ -92,6 +92,17 @@ async def generate(client):
     return await client.translate_caption("ブルース")
 
 
+async def test_eager_session_owns_llm_slot(server):
+    loop = asyncio.get_running_loop()
+    prev = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        assert await server.session().run(generate) == "blues, instrumental"
+        assert server.children[0].reaped
+    finally:
+        loop.set_task_factory(prev)
+
+
 @pytest.mark.parametrize("backend", ["llama_server", "polystrata"])
 async def test_owned_server_is_ready_then_reaped_before_music(server, monkeypatch, backend):
     for name in ("DISCORD_TOKEN", "DLFM_MCP_AUTH_TOKEN", "LLAMA_ARG_HOST", "HF_TOKEN"):

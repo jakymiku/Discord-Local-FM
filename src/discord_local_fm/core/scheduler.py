@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 import time
+import traceback
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -28,6 +29,17 @@ NewsProducer = Callable[[], Awaitable[ShowSegment | Sequence[ShowSegment] | None
 ShowLoader = Callable[[str], ShowManifest]
 
 log = logging.getLogger(__name__)
+
+
+def _error_location(exc: Exception) -> str:
+    """Prefer the deepest package frame without formatting source or exception text."""
+    internal = fallback = ""
+    for frame, lineno in traceback.walk_tb(exc.__traceback__):
+        fallback = f" ({Path(frame.f_code.co_filename).name}:{lineno})"
+        module = frame.f_globals.get("__name__")
+        if isinstance(module, str) and module.partition(".")[0] == "discord_local_fm":
+            internal = fallback
+    return internal or fallback
 
 
 class Scheduler:
@@ -218,7 +230,9 @@ class Scheduler:
             except Exception as exc:
                 # A failed rendering must not stop audio or expose lyrics/tokens in logs.
                 # Caller cancellation (CancelledError) intentionally propagates.
-                log.warning("Radio producer unavailable: %s", type(exc).__name__)
+                log.warning(
+                    "Radio producer unavailable: %s%s", type(exc).__name__, _error_location(exc)
+                )
 
     def _from_show(self, show_id: str) -> ShowSegment | None:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", show_id):

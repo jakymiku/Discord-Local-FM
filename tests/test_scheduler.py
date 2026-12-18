@@ -1,6 +1,7 @@
 """Offline sequencing tests: no Discord connection or real GPU producers."""
 
 import asyncio
+import re
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -37,6 +38,17 @@ async def titles(scheduler: Scheduler, count: int) -> list[str]:
         await scheduler.prefetch()
         result.append((await scheduler.next_segment()).title)
     return result
+
+
+async def test_prefetch_logs_safe_location_and_retries(radio, tmp_path, caplog):
+    render = AsyncMock(side_effect=[RuntimeError("secret lyrics"), [clip(tmp_path, "retry")]])
+    scheduler = Scheduler(radio, data_dir=tmp_path, batch_producer=render)
+    await scheduler.prefetch()
+    assert re.fullmatch(
+        r"Radio producer unavailable: RuntimeError \(scheduler\.py:\d+\)", caplog.messages[-1]
+    )
+    assert "secret lyrics" not in caplog.text
+    assert await titles(scheduler, 1) == ["retry"]
 
 
 async def test_mood_change_keeps_priority_and_replaces_stale_batches(radio, tmp_path):

@@ -90,22 +90,27 @@ class GpuArbiter:
         generation = self._generation
 
         async def invoke() -> T:
+            # Eager factories enter the job before create_task returns.
+            self._active = asyncio.current_task()
             return await job()
 
         async with self._lock:
             if self.gamemode_enabled or generation != self._generation:
                 raise GameModeError("Queued GPU job interrupted by game mode")
-            worker = asyncio.create_task(invoke())
-            self._active = worker
-            self.state.active_gpu_slot = slot
             try:
-                return await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                self._cancel_active()
-                await _finish(asyncio.gather(worker, return_exceptions=True))
-                if generation != self._generation and caller and not caller.cancelling():
-                    raise GameModeError("Running GPU job interrupted by game mode") from None
-                raise
+                self.state.active_gpu_slot = slot
+                worker = asyncio.create_task(invoke())
+                if not worker.done():
+                    # Lazy workers must be cancellable before their first tick.
+                    self._active = worker
+                try:
+                    return await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    self._cancel_active()
+                    await _finish(asyncio.gather(worker, return_exceptions=True))
+                    if generation != self._generation and caller and not caller.cancelling():
+                        raise GameModeError("Running GPU job interrupted by game mode") from None
+                    raise
             finally:
                 self._active = None
                 self.state.active_gpu_slot = GpuSlot.IDLE
