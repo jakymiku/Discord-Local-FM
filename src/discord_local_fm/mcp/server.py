@@ -92,6 +92,30 @@ def _tools(controller: RadioController, prebake: Prebake | None) -> list[Tool]:
         return tool
 
     @expose
+    async def radio_list_library() -> dict[str, object]:
+        """List playable tracks newest first."""
+        return {
+            "tracks": [
+                m.model_dump(mode="json")
+                for m in controller.list_library_tracks(data_dir=controller.data_dir)
+            ]
+        }
+
+    @expose
+    async def radio_queue_library_track(target: StrictInt | str) -> dict[str, object]:
+        """Reserve a track by one-based index or filename."""
+        return controller.queue_library_track(target, data_dir=controller.data_dir).model_dump(
+            mode="json"
+        )
+
+    @expose
+    async def radio_get_request_progress() -> dict[str, object]:
+        """List request states and estimated wait times."""
+        return {
+            "requests": [row.model_dump(mode="json") for row in controller.get_request_progress()]
+        }
+
+    @expose
     async def radio_get_status() -> dict[str, object]:
         """Current station state and queue counts, not settings, mail or lyrics."""
         return controller.get_status().model_dump(mode="json")

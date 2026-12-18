@@ -169,6 +169,27 @@ async def test_settings_and_volume(controller, tmp_path):
         assert "サーバー A" in status and "次回サーバー B" in status
 
 
+async def test_settings_intel_corner(controller, tmp_path):
+    from discord_local_fm.config import load_app_config
+    from discord_local_fm.tui.app import SettingsDialog
+
+    path = tmp_path / "config.toml"
+    app = RadioApp(controller, config_path=path, live=True)
+    async with app.run_test() as pilot:
+        await pilot.press("c", *(["down"] * 8))
+        assert isinstance(app.screen, SettingsDialog)
+        await pilot.press("enter", "down", "enter")
+        await pilot.press("down", "enter", "enter")
+        await pilot.press("down", "enter", "down", "down", "down", "down", "enter")
+        await pilot.press("down", "enter", "down", "enter")
+        saved = load_app_config(path).intel
+        assert saved == controller.config.intel
+        assert saved.bulletin_mode == "short"
+        assert saved.corner_max_weather == 0
+        assert saved.corner_max_news == 6
+        assert saved.corner_target_parts == 2
+
+
 async def test_launcher_navigation(controller, tmp_path):
     from discord_local_fm.tui.app import GuildDialog, LauncherApp
 
@@ -231,3 +252,30 @@ async def test_setup_wizard(controller, tmp_path, monkeypatch):
     cfg = load_app_config(path)
     assert not cfg.gpu.yue2_enabled and not cfg.intel.enabled
     assert cfg.llm.backend == "llama_server" and "8B" in cfg.llm.model
+
+
+async def test_library_picker(controller, tmp_path):
+    from discord_local_fm.core.catalog import record_track_metadata
+    from discord_local_fm.core.models import TrackMetadata
+
+    (tmp_path / "tracks").mkdir(exist_ok=True)
+    (tmp_path / "tracks" / "one.mp3").write_bytes(b"test")
+    record_track_metadata(
+        tmp_path, TrackMetadata(filename="one.mp3", title="街", theme="夜風", mood="jazz")
+    )
+
+    from discord_local_fm.tui.app import LibraryDialog
+
+    selected = []
+    controller.set_library_handler(lambda path, title: selected.append(title))
+    controller.queue_track(TrackRequest(request_id="one", mood="ambient"))
+    app = RadioApp(controller, data_dir=tmp_path)
+    async with app.run_test() as pilot:
+        label = str(app.query_one("#queue", OptionList).get_option_at_index(1).prompt)
+        assert "待ち" in label and "再生目安" in label
+        await pilot.press("k")
+        assert isinstance(app.screen, LibraryDialog)
+        label = str(app.screen.query_one(OptionList).get_option_at_index(0).prompt)
+        assert "夜風" in label and "jazz" in label
+        await pilot.press("enter")
+        assert selected == ["街"]

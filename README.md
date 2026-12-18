@@ -63,6 +63,8 @@ uv run dlfm --setup             # 自動セットアップウィザード
 uv run dlfm --setup --headless  # PCスペック診断と推奨プロファイルを JSON 出力
 uv run dlfm --update            # 各コンポーネントの最新バージョン確認
 uv run dlfm --update --apply    # 更新可能な管理対象を自動更新
+uv run dlfm --library           # 過去の生成曲一覧（お題・曲調付き）を CUI 表示
+uv run dlfm --standalone --play-track 1  # 指定した過去曲からスタンドアロン再生開始
 uv run dlfm --check             # 設定と DJ プリセットの検証のみ
 uv run dlfm --check-engines     # エンジンパスの検証のみ
 uv run dlfm --check-models      # モデルパスの存在確認のみ
@@ -97,10 +99,11 @@ Discord Developer Portal の **OAuth2 → URL Generator** で以下だけを選�
 | `/radio join` / `leave` | 管理者 / ホスト | 参加中の通常 VC で放送開始 / 終了・切断 |
 | `/radio volume [level] [delta]` | 管理者 / ホスト | 再生中の音量をリアルタイム変更（10〜150% または増減） |
 | `/radio save [back] [public]` | VC 内全員 | 今流れている曲（または最大 5 曲前）を MP3 添付共有＋`data/favorites/` 保存 |
-| `/radio queue <mood> [lyrics_mode] ...` | VC 内全員 | 曲を匿名リクエスト（インスト / おまかせ歌詞 / 任意歌詞 Modal） |
-| `/radio queue_list` | VC 内全員 | リクエスト待ち一覧（先頭 10 件） |
+| `/radio library [pick] [page]` | VC 内全員 | 過去の生成曲一覧（お題・曲調付き）を表示、`pick:番号` で次の曲として即予約 |
+| `/radio queue <mood> [lyrics_mode] ...` | VC 内全員 | 曲を匿名リクエスト（再生目安時間付き・バッチ早期切り上げで優先生成） |
+| `/radio queue_list` | VC 内全員 | リクエスト待ち一覧（作成完了 / 生成中 / 待ち状態と再生目安時間） |
 | `/radio mail <message>` | VC 内全員 | DJ への匿名お便り送信 |
-| `/radio status` | VC 内全員 | モード・GPU・音量・キュー・作り置き状況の確認 |
+| `/radio status` | VC 内全員 | モード・GPU・音量・リクエスト進捗＆再生目安・作り置き状況の確認 |
 | `/radio news [category] [area]` | 管理者 / ホスト | ニュース＆天気コーナー予約（`area:静岡` 等で 47 都道府県・主要都市をオンデマンド取得） |
 | `/radio mood <prompt> [now]` | 管理者 / ホスト | 曲調を変更（`now:true` で現在曲もスキップ） |
 | `/radio skip` | 管理者 / ホスト | 再生中の音声をスキップ |
@@ -118,11 +121,11 @@ Discord Developer Portal の **OAuth2 → URL Generator** で以下だけを選�
 | `n` | 再生中の音声を即スキップ |
 | `a` | 曲リクエストを追加 |
 | `m` | 曲調を変更 |
-| `f` | 再生中／直前の曲を `data/favorites/` へお気に入り保存 |
+| `f` / `k` | お気に入り保存（`data/favorites/`） / 過去曲一覧（お題・曲調付き）から即再生予約 |
 | `r` / `w` | ニュース＆主要5都市天気予約 / 地名指定天気の予約 |
 | `d` / `b` | DJ 切替 / バッチプリセット切替 |
 | `g` / `p` / `l` | ゲームモード切替 / 作り置き実行 / 保存済み番組の選択再生 |
-| `c` | 設定画面（接続サーバー切替・ホスト管理者登録・情報 ON/OFF・YuE2・自動退出・初期音量） |
+| `c` | 設定画面（接続サーバー・管理者・情報ON/OFF・天気地点数・ニュース件数・パート数・YuE2・自動退出・初期音量） |
 | `s` | 12 バンド FFT オーディオビジュアライザー表示切替 |
 | `q` | 安全に終了 |
 

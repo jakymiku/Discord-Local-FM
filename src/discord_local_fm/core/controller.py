@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import re
 import shutil
+import time
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal
 
-from discord_local_fm.config import AppConfig, GuildEntry, recommended_yue2_reserve_sec
+from discord_local_fm.config import AppConfig, GuildEntry, IntelConfig, recommended_yue2_reserve_sec
+from discord_local_fm.core import catalog
 from discord_local_fm.core.gpu_arbiter import GpuArbiter
 from discord_local_fm.core.intel_fetcher import resolve_weather_area
 from discord_local_fm.core.mixer import resolve_audio_path
@@ -19,8 +21,11 @@ from discord_local_fm.core.models import (
     BatchSettings,
     DJPersona,
     ListenerMail,
+    LyricsMode,
     RadioState,
+    RequestProgress,
     SavedTrack,
+    TrackMetadata,
     TrackRequest,
 )
 
@@ -64,6 +69,26 @@ def _copy_favorite(source: Path, folder: Path, size: int) -> Path:
     return target
 
 
+def format_eta(seconds: int | None) -> str:
+    if not seconds or seconds < 0:
+        return "まもなく"
+    minutes, rest = divmod(seconds, 60)
+    return "約" + (f"{minutes}分" if minutes else "") + (f"{rest}秒" if rest else "") + "後"
+
+
+def progress_row(req: TrackRequest, status: str, wait: float) -> RequestProgress:
+    return RequestProgress(
+        request_id=req.request_id,
+        title=(req.lyrics_theme or req.mood)[:100],
+        mood=req.mood,
+        requester=req.requester,
+        lyrics_mode=req.lyrics_mode,
+        duration_sec=req.duration_sec,
+        status=status,
+        estimated_wait_sec=round(wait),
+    )
+
+
 class RadioController:
     """Single source of truth for controlling Discord Local FM (see PLAN.md §2 & §3)."""
 
@@ -83,6 +108,76 @@ class RadioController:
         self._news_handler: Callable[..., None] | None = None
 
         self.idle_timeout_changed: Callable[[], None] | None = None
+
+        self.data_dir = Path("data")
+        self._library_handler: Callable[[Path, str], None] | None = None
+        self._progress_provider: Callable[[], list[RequestProgress]] | None = None
+        self.remaining: Callable[[], float | None] = lambda: None
+
+    def list_library_tracks(self, *, data_dir: Path = Path("data")) -> list[TrackMetadata]:
+        return catalog.list_library_tracks(data_dir)
+
+    def set_library_handler(self, handler: Callable[[Path, str], None] | None) -> None:
+        self._library_handler = handler
+
+    def queue_library_track(
+        self, target: str | int, *, data_dir: Path = Path("data")
+    ) -> TrackMetadata:
+        tracks = self.list_library_tracks(data_dir=data_dir)
+        if type(target) is int and 1 <= target <= len(tracks):
+            meta = tracks[target - 1]
+        else:
+            meta = next((m for m in tracks if m.filename == target), None)
+        if meta is None:
+            raise ValueError("曲が見つかりません。")
+        path = resolve_audio_path(Path("tracks") / meta.filename, data_dir=data_dir)
+        if not self._library_handler:
+            raise ValueError("放送を開始してください。")
+        self._library_handler(path, meta.title)
+        return meta
+
+    def library_eta(self) -> str:
+        return format_eta(round(self.remaining() or 0))
+
+    def set_progress_provider(self, provider: Callable[[], list[RequestProgress]] | None) -> None:
+        self._progress_provider = provider
+
+    def generation_seconds(self, req: TrackRequest, use_yue2: bool | None = None) -> float:
+        gpu = self.config.gpu
+        if use_yue2 is None:
+            use_yue2 = (
+                gpu.yue2_enabled
+                and gpu.yue2_live
+                and (req.lyrics_mode != LyricsMode.INSTRUMENTAL or gpu.yue2_policy == "always")
+            )
+        rate = gpu.ace_estimated_sec_per_min
+        if use_yue2 and req.duration_sec <= 360:
+            rate += gpu.yue2_estimated_sec_per_min
+        return rate * req.duration_sec / 60 + 15
+
+    def pending_progress(
+        self,
+        playback: float,
+        generating: tuple[TrackRequest, float] | None = None,
+        use_yue2: bool | None = None,
+        *,
+        producer_free: float = 0,
+    ) -> list[RequestProgress]:
+        rows = []
+        for req in self.request_queue:
+            active = generating is not None and req is generating[0]
+            seconds = self.generation_seconds(req, use_yue2 if active else None)
+            if active:
+                seconds = max(0, seconds - (time.monotonic() - generating[1]))
+            start = max(playback, seconds if active else producer_free + seconds)
+            # The single priority slot opens as the preceding song starts.
+            producer_free = start
+            rows.append(progress_row(req, "generating" if active else "queued", start))
+            playback = start + req.duration_sec
+        return rows
+
+    def get_request_progress(self) -> list[RequestProgress]:
+        return self._progress_provider() if self._progress_provider else self.pending_progress(0)
 
     def setup_manager(self, path: Path, plan=None):
         from discord_local_fm.setup_manager import SetupManager, current_plan
@@ -174,6 +269,25 @@ class RadioController:
     def set_intel_enabled(self, enabled: bool) -> bool:
         self.config.intel.enabled = enabled
         return enabled
+
+    def set_intel_corner(
+        self, *, mode: Literal["corner", "short"] | None = None,
+        weather_count: int | None = None, news_count: int | None = None,
+        target_parts: int | None = None,
+    ) -> IntelConfig:
+        intel = self.config.intel
+        options = {
+            "bulletin_mode": mode,
+            "corner_max_weather": weather_count,
+            "corner_max_news": news_count,
+            "corner_target_parts": target_parts,
+        }
+        changes = {key: value for key, value in options.items() if value is not None}
+        # Validate all changes before updating the instance shared with IntelFetcher.
+        validated = IntelConfig.model_validate(intel.model_dump() | changes)
+        for key in changes:
+            setattr(intel, key, getattr(validated, key))
+        return intel
 
     def set_yue2_policy(self, policy: Literal["alternate", "always", "vocals_only"]) -> str:
         if policy not in ("alternate", "always", "vocals_only"):

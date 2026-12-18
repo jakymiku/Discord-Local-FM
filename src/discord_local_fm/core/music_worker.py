@@ -484,6 +484,7 @@ class MusicWorker:
                     output.rename(target)
                 else:
                     target.hardlink_to(output)
+                self.last_engine = "yue2" if output.name == "yue2.mp3" else "ace"
             except BaseException:
                 if wrote_lyrics:
                     lyrics_path.unlink(missing_ok=True)

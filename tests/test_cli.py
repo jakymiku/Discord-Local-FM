@@ -218,6 +218,33 @@ def test_standalone_without_discord(tmp_path, monkeypatch):
     run.assert_awaited_once()
     engines.require.assert_called_once_with("ffmpeg")
     engines.activate.assert_called_once()
+    folder = tmp_path / "data" / "tracks"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ("a.mp3", "z.mp3"):
+        (folder / name).write_bytes(b"fixture")
+
+    async def first(player):
+        assert (await player.scheduler.next_segment()).audio_path.name == "z.mp3"
+
+    monkeypatch.setattr(LocalRadioPlayer, "run", first)
+    assert main([*args, "--play-track", "z.mp3"]) == 0
+    assert main([*args, "--play-track", "0"]) == 2
+    monkeypatch.setattr(LocalRadioPlayer, "run", run)
     Path("config.toml").write_text('[mcp]\nenabled = true\ntransport = "stdio"\n')
     assert main([*args, "--mcp"]) == 2
     run.assert_awaited_once()
+
+
+def test_library_cli(tmp_path, capsys):
+    from discord_local_fm.core.catalog import record_track_metadata
+    from discord_local_fm.core.models import TrackMetadata
+
+    (tmp_path / "tracks").mkdir(exist_ok=True)
+    (tmp_path / "tracks" / "one.mp3").write_bytes(b"test")
+    record_track_metadata(
+        tmp_path, TrackMetadata(filename="one.mp3", title="街", theme="夜風", mood="jazz")
+    )
+
+    assert main(["--library", "--data-dir", str(tmp_path)]) == 0
+    output = capsys.readouterr().out
+    assert all(s in output for s in ("1.", "街", "夜風", "jazz", "165秒", "one.mp3"))

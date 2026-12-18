@@ -11,7 +11,7 @@ from contextlib import closing, suppress
 import discord
 from discord import app_commands
 
-from discord_local_fm.core.controller import RadioController
+from discord_local_fm.core.controller import RadioController, format_eta
 from discord_local_fm.core.intel_fetcher import clean_text
 from discord_local_fm.core.mixer import PCMSource
 from discord_local_fm.core.models import RadioMode, SavedTrack, ShowManifest, ShowSegment
@@ -20,6 +20,21 @@ from discord_local_fm.core.spectrum import Spectrum
 
 Prebake = Callable[..., Awaitable[ShowManifest]]
 log = logging.getLogger(__name__)
+
+
+def request_receipt(controller: RadioController, request_id: str) -> str:
+    eta = next(
+        (
+            row.estimated_wait_sec
+            for row in controller.get_request_progress()
+            if row.request_id == request_id
+        ),
+        None,
+    )
+    return (
+        f"リクエストを受け付けました（再生目安：{format_eta(eta)}）。"
+        "/radio status で作成完了や待ち状況を確認できます。"
+    )
 
 
 async def reply(interaction: discord.Interaction, message: str) -> None:
@@ -183,8 +198,11 @@ class RadioBot(discord.Client):
     def _refresh_idle_timer(self) -> None:
         voice = self._voice
         delay = self.controller.config.discord.idle_disconnect_sec
-        if not delay or not voice or not voice.is_connected() or self._human_listener_count(
-            voice.channel
+        if (
+            not delay
+            or not voice
+            or not voice.is_connected()
+            or self._human_listener_count(voice.channel)
         ):
             if self._idle_task:
                 self._idle_task.cancel()
@@ -197,7 +215,8 @@ class RadioBot(discord.Client):
             await asyncio.sleep(delay)
             async with self._voice_lock:
                 if (
-                    voice is self._voice and voice.is_connected()
+                    voice is self._voice
+                    and voice.is_connected()
                     and self.controller.config.discord.idle_disconnect_sec == delay
                     and not self._human_listener_count(voice.channel)
                 ):
@@ -220,7 +239,8 @@ class RadioBot(discord.Client):
                 ):
                     await self._detach()
         elif self._channel_id is not None and self._channel_id in (
-            getattr(before.channel, "id", None), getattr(after.channel, "id", None)
+            getattr(before.channel, "id", None),
+            getattr(after.channel, "id", None),
         ):
             self._refresh_idle_timer()
 
@@ -266,8 +286,11 @@ class RadioBot(discord.Client):
 
             try:
                 source = PCMSource(
-                    segment, data_dir=self.scheduler.data_dir, executable=self.ffmpeg,
-                    on_pcm=tap, volume=volume,
+                    segment,
+                    data_dir=self.scheduler.data_dir,
+                    executable=self.ffmpeg,
+                    on_pcm=tap,
+                    volume=volume,
                 )
             except BaseException:
                 spectrum.end(token)
@@ -281,6 +304,11 @@ class RadioBot(discord.Client):
             raise
         self._finished = done
         try:
+            if segment.kind == "track":
+                log.info(
+                    "▶ 再生開始: %s",
+                    " ".join((segment.title or segment.audio_path.stem).split())[:100],
+                )
             if started := getattr(self.scheduler, "started", None):
                 started(segment)
             if await done and (played := getattr(self.scheduler, "played", None)):

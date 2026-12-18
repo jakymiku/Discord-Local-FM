@@ -7,7 +7,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class LyricsMode(StrEnum):
@@ -75,6 +75,35 @@ class TrackRequest(BaseModel):
     requester: str = "listener"
     duration_sec: int = Field(default=165, ge=30, le=600)
     created_at: datetime = Field(default_factory=datetime.now)
+
+
+class TrackMetadata(BaseModel):
+    filename: str
+    title: str
+    mood: str
+    theme: str | None = None
+    lyrics_mode: LyricsMode = LyricsMode.INSTRUMENTAL
+    duration_sec: int = Field(default=165, ge=1, le=3600)
+    engine: Literal["ace", "yue2", "unknown"] = "unknown"
+    created_at: datetime = Field(default_factory=datetime.now)
+
+    @field_validator("filename")
+    @classmethod
+    def basename(cls, value: str) -> str:
+        if not value or value in {".", ".."} or any(c in value for c in "/\\:\0"):
+            raise ValueError("Expected a track filename")
+        return value
+
+
+class RequestProgress(BaseModel):
+    request_id: str
+    title: str
+    mood: str
+    requester: str
+    lyrics_mode: LyricsMode = LyricsMode.INSTRUMENTAL
+    duration_sec: int = 165
+    status: Literal["queued", "generating", "ready", "playing"]
+    estimated_wait_sec: int | None = None
 
 
 class ListenerMail(BaseModel):

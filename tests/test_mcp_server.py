@@ -53,6 +53,9 @@ async def test_stdio_cli_handshake_tools_and_error(tmp_path):
         tools = (await client.list_tools()).tools
         assert {tool.name for tool in tools} == {
             "radio_get_status",
+            "radio_list_library",
+            "radio_queue_library_track",
+            "radio_get_request_progress",
             "radio_save_favorite",
             "radio_queue_track",
             "radio_set_batch",
@@ -310,3 +313,25 @@ async def test_save_favorite(controller, tmp_path, monkeypatch):
     for back in (-1, 6, True, "0"):
         with pytest.raises(ToolError):
             await call(server, "save_favorite", back=back)
+
+
+async def test_library_progress(controller, tmp_path):
+    from discord_local_fm.core.catalog import record_track_metadata
+    from discord_local_fm.core.models import TrackMetadata
+
+    (tmp_path / "tracks").mkdir(exist_ok=True)
+    (tmp_path / "tracks" / "one.mp3").write_bytes(b"test")
+    record_track_metadata(
+        tmp_path, TrackMetadata(filename="one.mp3", title="街", theme="夜風", mood="jazz")
+    )
+
+    from discord_local_fm.core.scheduler import Scheduler
+
+    scheduler = Scheduler(controller, data_dir=tmp_path)
+    server = create_server(controller)
+    listing = await call(server, "list_library")
+    assert listing["tracks"][0]["theme"] == "夜風" and str(tmp_path) not in str(listing)
+    assert (await call(server, "queue_library_track", target=1))["filename"] == "one.mp3"
+    assert (await scheduler.next_segment()).title == "街"
+    await call(server, "queue_track", mood="jazz")
+    assert (await call(server, "get_request_progress"))["requests"][0]["status"] == "queued"

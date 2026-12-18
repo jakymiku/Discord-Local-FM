@@ -140,9 +140,9 @@ def select_corner_items(
     for item in sorted(weather, key=lambda i: _priority(i.summary), reverse=True):
         areas.setdefault(_area(item), deque()).append(item)
     return (
-        *_round_robin(areas, max_weather),
+        *_round_robin(areas, max(0, max_weather)),
         *traffic[:max(0, max_traffic)],
-        *_round_robin(news, max_news),
+        *_round_robin(news, max(0, max_news)),
     )
 
 

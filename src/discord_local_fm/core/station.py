@@ -10,6 +10,7 @@ from pathlib import Path
 
 from discord_local_fm.config import AppConfig
 from discord_local_fm.core.bulletin import build_bulletin, render_bulletin, select_corner_items
+from discord_local_fm.core.catalog import load_track_catalog, record_generated
 from discord_local_fm.core.controller import RadioController
 from discord_local_fm.core.gpu_arbiter import GameModeError
 from discord_local_fm.core.intel_fetcher import clean_text
@@ -45,7 +46,6 @@ class LiveScheduler(Scheduler):
         )
         self._intel = station.runtime.intel
         self._deadline: float | None = None
-        self._durations: dict[Path, float] = {}
         self._bulletins: dict[Path, tuple[IntelItem, ...]] = {}
         self._nonfinal: set[Path] = set()
         self.current_bed: Path | None = None
@@ -93,13 +93,17 @@ class LiveScheduler(Scheduler):
         # A generated track's requested length is an estimate, not a decoded duration.
         seconds = self._durations.get(segment.audio_path)
         if seconds is None and segment.kind == "track":
-            seconds = self.controller.config.discord.default_track_duration
+            meta = load_track_catalog(self.data_dir).get(segment.audio_path.name)
+            seconds = (
+                meta.duration_sec if meta else self.controller.config.discord.default_track_duration
+            )
         self._deadline = time.monotonic() + seconds if seconds is not None else None
 
     def remaining(self) -> float | None:
         return None if self._deadline is None else max(0.0, self._deadline - time.monotonic())
 
     def played(self, segment: ShowSegment) -> None:
+        super().played(segment)
         self._deadline = None
         self.on_air_hashes = frozenset()
         if segment.kind == "news":
@@ -126,6 +130,7 @@ class Station:
             self.controller.gpu,
             planner=self._plan_show,
             music=self._prebake_music,
+            music_engine=lambda: getattr(runtime.music, "last_engine", "ace"),
             tts=runtime.tts.synthesize,
             data_dir=data_dir,
         )
@@ -210,6 +215,11 @@ class Station:
         self._live()
         remaining = self.scheduler.remaining()
         use, deadline = self._choose_yue2(req, prebake=False, remaining=remaining)
+        self.scheduler.generating_yue2 = (
+            use
+            if self.controller.request_queue and self.controller.request_queue[0] is req
+            else None
+        )
         if use and deadline is not None:
             path = await self.runtime.music.generate(
                 req, caption, lyrics=lyrics, use_yue2=True, yue2_deadline=deadline
@@ -219,6 +229,13 @@ class Station:
         else:
             path = await self.runtime.music.generate(req, caption, lyrics=lyrics)
         path = resolve_audio_path(path, data_dir=self.data_dir)
+        record_generated(
+            self.data_dir,
+            path,
+            req,
+            title,
+            getattr(self.runtime.music, "last_engine", "yue2" if use else "ace"),
+        )
         self.scheduler.remember(path, req.duration_sec)
         return ShowSegment(kind="track", audio_path=path, title=title)
 
@@ -296,11 +313,14 @@ class Station:
             )
             tracks.append(await self._track(req, song.music_caption_en, song.title_ja))
 
+            if self.controller.request_queue:
+                break
+
         # Spread talks evenly, including non-integral ratios such as 4 songs : 2 talks.
         segments = []
         index = 0
         for i, track in enumerate(tracks, start=1):
-            while index < i * len(plan.announcements) // len(tracks):
+            while index < i * len(plan.announcements) // len(plan.tracks):
                 talk = plan.announcements[index]
                 segments.append(
                     await self._speak(dj, talk.text, talk.style_caption, track.audio_path)
@@ -308,7 +328,12 @@ class Station:
                 index += 1
             segments.append(track)
         self._live()
-        if mails and not plan.fallback and queue[: len(mails)] == mails:
+        if (
+            mails
+            and len(tracks) == len(plan.tracks)
+            and not plan.fallback
+            and queue[: len(mails)] == mails
+        ):
             del queue[: len(mails)]
             self.controller.get_status()
         return segments
@@ -342,19 +367,23 @@ class Station:
             else:
                 # The requested category is already filtered above. Include weather too.
                 category = None
-        candidates = build_bulletin(items, category=category)
-        bulletin = render_bulletin(candidates)
         short = config.bulletin_mode == "short"
-        corner = () if short else select_corner_items(items, category=category)
+        corner = () if short else select_corner_items(
+            items, category=category,
+            max_weather=1 if area is not None else config.corner_max_weather,
+            max_news=config.corner_max_news,
+        )
+        candidates = build_bulletin(items if short else corner, category=category)
+        bulletin = render_bulletin(candidates)
         if not corner and bulletin is None:
             return None
         dj = self._dj()
         remaining = self.scheduler.remaining()
         margin = self.controller.config.gpu.tts_safety_margin_sec
         try:
-            if corner and (remaining is None or remaining - margin >= 20):
-                budget = 90.0 if remaining is None else min(90.0, remaining - margin)
-                async with asyncio.timeout(budget):
+            if corner:
+                # The scheduler can air a completed corner at a later track boundary.
+                async with asyncio.timeout(90.0):
                     self._live()
                     enriched = await self.runtime.intel.fetch_article_bodies(corner)
                     self._live()

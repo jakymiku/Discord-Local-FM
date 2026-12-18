@@ -135,6 +135,7 @@ async def test_offline_creation_minimal_intents_and_single_guild_sync(station):
         "leave",
         "queue",
         "queue_list",
+        "library",
         "mail",
         "mood",
         "dj",
@@ -434,3 +435,28 @@ async def test_host_and_idle_disconnect(station):
     await bot.on_voice_state_update(actor.user, inside, outside)
     await asyncio.wait_for(bot._idle_task, timeout=3)
     assert not station.voice.connected and bot._idle_task is None
+
+
+async def test_library_and_ready(station, tmp_path):
+    from discord_local_fm.core.catalog import record_track_metadata
+    from discord_local_fm.core.models import TrackMetadata
+
+    (tmp_path / "tracks").mkdir(exist_ok=True)
+    (tmp_path / "tracks" / "one.mp3").write_bytes(b"test")
+    record_track_metadata(
+        tmp_path, TrackMetadata(filename="one.mp3", title="街", theme="夜風", mood="jazz")
+    )
+
+    s = station
+    await invoke(s.bot, "join", s.admin())
+    listing = await invoke(s.bot, "library", s.listener())
+    assert "夜風" in listing and "jazz" in listing
+    assert "再生目安" in await invoke(s.bot, "library", s.listener(), pick=1)
+    assert s.scheduler._priority[0].title == "街"
+    assert "再生目安" in await invoke(s.bot, "queue", s.listener(), mood="private")
+    row = s.ctrl.get_request_progress()[0]
+    row.status = "ready"
+    s.ctrl.set_progress_provider(lambda: [row])
+    for route in ("queue_list", "status"):
+        response = await invoke(s.bot, route, s.listener())
+        assert "作成完了" in response and "再生目安" in response and "private" not in response

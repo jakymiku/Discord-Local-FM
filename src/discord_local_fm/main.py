@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
 from collections.abc import Coroutine
@@ -76,6 +77,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--update", action="store_true", help="更新確認")
     parser.add_argument("--apply", action="store_true", help="更新を適用")
+    parser.add_argument("--library", action="store_true", help="過去曲一覧を表示")
+    parser.add_argument("--play-track", help="最初に再生する過去曲の番号またはファイル名")
     return parser
 
 
@@ -118,6 +121,7 @@ async def _run_station(
     enable_mcp: bool,
     with_tui: bool,
     enable_standalone: bool = False,
+    play_track: str | None = None,
 ) -> None:
     from discord_local_fm.core.station import create_station
 
@@ -159,6 +163,12 @@ async def _run_station(
             raise CliError("エンジンの参照先を --check-engines で確認してください") from exc
 
     station = create_station(cfg, djs, data_dir=data_dir)
+    if play_track is not None:
+        try:
+            target = int(play_track) if play_track.isdecimal() else play_track
+            station.controller.queue_library_track(target, data_dir=data_dir)
+        except ValueError:
+            raise CliError("指定された過去曲を予約できません。") from None
     tasks: list[Coroutine] = []
     spectrum = None
     if playback and with_tui:
@@ -223,6 +233,23 @@ def main(argv: list[str] | None = None) -> int:
             args.update,
         )
     )
+    if args.play_track is not None and not (args.discord or args.standalone):
+        parser.error("--play-track requires --discord or --standalone")
+    if args.library:
+        tracks = RadioController(AppConfig(), {}).list_library_tracks(
+            data_dir=args.data_dir or Path("data")
+        )
+        for i, meta in enumerate(tracks, 1):
+            print(
+                f"{i}. {meta.title}（お題：{meta.theme or 'なし'}） / 曲調：{meta.mood}"
+                f" / {meta.duration_sec}秒 / {meta.filename}"
+            )
+        if not tracks:
+            print("過去曲がありません。")
+        return 0
+    if args.headless and (args.discord or args.standalone):
+        logging.basicConfig()
+        logging.getLogger("discord_local_fm").setLevel(logging.INFO)
     if args.discord and args.standalone:
         parser.error("--standalone and --discord are mutually exclusive")
     if args.launcher and (check_count or args.headless):
@@ -353,6 +380,7 @@ def main(argv: list[str] | None = None) -> int:
                         data_dir=data_dir,
                         enable_discord=args.discord,
                         enable_standalone=args.standalone,
+                        play_track=args.play_track,
                         enable_mcp=args.mcp,
                         with_tui=args.launcher or (cfg.ui.default_tui and not args.headless),
                     )
@@ -378,7 +406,9 @@ def main(argv: list[str] | None = None) -> int:
 
     from discord_local_fm.tui.app import RadioApp
 
-    RadioApp(RadioController(cfg, djs)).run()
+    ctrl = RadioController(cfg, djs)
+    ctrl.data_dir = data_dir
+    RadioApp(ctrl).run()
     return 0
 
 

@@ -8,6 +8,7 @@ from unittest.mock import ANY, AsyncMock, Mock
 import pytest
 
 from discord_local_fm.config import AppConfig
+from discord_local_fm.core.catalog import load_track_catalog
 from discord_local_fm.core.gpu_arbiter import GameModeError
 from discord_local_fm.core.llm_client import Announcement, BatchPlan, LyricsPlan, TrackPlan
 from discord_local_fm.core.llm_session import LLMSession
@@ -135,6 +136,9 @@ async def test_request_lyrics_and_intro(rig, mode, caption, lyrics):
     intro, song = await rig.queue.next_segment(), await rig.queue.next_segment()
     assert intro.kind == "announcement" and intro.bgm_path == song.audio_path
     assert song.kind == "track" and song.title == "夜空"
+    meta = load_track_catalog(rig.station.data_dir)[song.audio_path.name]
+    assert (meta.title, meta.theme, meta.mood) == ("夜空", "夜空", "ジャズ")
+    assert (meta.lyrics_mode, meta.duration_sec, meta.engine) == (mode, 42, "ace")
     assert rig.songs == [(caption, 42, lyrics)]
     assert rig.radio.get_status().queued_requests == 0
     text = rig.speech[0].text
@@ -266,6 +270,9 @@ async def test_prebake_single_lease_then_game_pack(rig):
     rig.radio.add_dj(DJ.model_copy(update={"dj_id": "b"}))
     async with asyncio.timeout(3):
         show = await rig.station.prebake(mood="trance", dj_id="b")
+    catalog = load_track_catalog(rig.station.data_dir)
+    assert {m.title for m in catalog.values()} == {"曲0", "曲1"}
+    assert all(m.mood == "trance" and m.duration_sec == 300 for m in catalog.values())
     assert show.target_minutes == 10 and show.dj_id == "b" and show.mood == "trance"
     assert all(job.mode == "full" for job in rig.speech)
     assert rig.radio.state.mode == RadioMode.REALTIME and rig.radio.state.active_dj_id == "a"
@@ -289,13 +296,16 @@ async def test_live_speech_rejects_linked_directory(rig, tmp_path):
     assert not list(target.iterdir()) and len(rig.radio.request_queue) == 1
 
 
-@pytest.mark.parametrize(("enabled", "live", "runway", "expected"), [
-    (False, True, 100, False),
-    (True, False, 100, False),
-    (True, True, None, False),
-    (True, True, 20, False),
-    (True, True, 90, True),
-])
+@pytest.mark.parametrize(
+    ("enabled", "live", "runway", "expected"),
+    [
+        (False, True, 100, False),
+        (True, False, 100, False),
+        (True, True, None, False),
+        (True, True, 20, False),
+        (True, True, 90, True),
+    ],
+)
 async def test_yue2_live_uses_only_buffer_with_opt_in(
     rig, monkeypatch, enabled, live, runway, expected
 ):
@@ -331,9 +341,7 @@ async def test_yue2_prebake_opt_in_independent_of_live(rig, monkeypatch, prebake
         ("always", [True] * 6),
     ],
 )
-async def test_yue2_selection_with_interleaved_vocals(
-    rig, monkeypatch, prebake, policy, expected
-):
+async def test_yue2_selection_with_interleaved_vocals(rig, monkeypatch, prebake, policy, expected):
     gpu = rig.radio.config.gpu
     gpu.yue2_enabled = gpu.yue2_live = gpu.yue2_prebake = True
     assert gpu.yue2_policy == "alternate"
@@ -363,7 +371,9 @@ async def test_yue2_idle_vocals_and_short_buffer_preserve_next_turn(rig, monkeyp
     gpu.yue2_enabled = gpu.yue2_live = True
     song = TrackRequest(request_id="song", mood="jazz")
     vocal = TrackRequest(
-        request_id="voice", mood="jazz", lyrics_mode=mode,
+        request_id="voice",
+        mood="jazz",
+        lyrics_mode=mode,
         lyrics_text=LYRICS if mode == LyricsMode.CUSTOM else None,
     )
     generate = AsyncMock(return_value=wav(rig.station.data_dir / "tracks" / "next.wav"))
@@ -382,13 +392,19 @@ async def test_fm_bulletin_uses_llm_runway_and_only_acks_on_air_items(rig, monke
     items = [
         IntelItem(category="game", title="新作ゲーム発表", summary="", source_hash="a"),
         IntelItem(
-            category="weather", title="東京都", summary="今夜は雨。",
+            category="weather",
+            title="東京都",
+            summary="今夜は雨。",
             source_url="https://www.jma.go.jp/bosai/forecast/data/overview_forecast/130000.json",
             source_hash="b",
         ),
-        IntelItem(category="rail", title="東北新幹線は運転見合わせ", summary="",
-                  source_url="https://traininfo.jreast.co.jp/train_info/shinkansen.aspx",
-                  source_hash="c"),
+        IntelItem(
+            category="rail",
+            title="東北新幹線は運転見合わせ",
+            summary="",
+            source_url="https://traininfo.jreast.co.jp/train_info/shinkansen.aspx",
+            source_hash="c",
+        ),
     ]
     rig.radio.config.intel.enabled = True
     rig.runtime.intel.fetch.return_value = items
@@ -424,7 +440,10 @@ async def test_stale_traffic_does_not_replace_ready_intro(rig, tmp_path):
     from discord_local_fm.core.models import ShowSegment
 
     stale = IntelItem(
-        category="rail", title="新幹線が運休", summary="", source_hash="old",
+        category="rail",
+        title="新幹線が運休",
+        summary="",
+        source_hash="old",
         fetched_at=datetime.now() - timedelta(minutes=16),
     )
     old = ShowSegment(kind="news", audio_path=wav(tmp_path / "voices" / "old.wav"))
@@ -434,6 +453,50 @@ async def test_stale_traffic_does_not_replace_ready_intro(rig, tmp_path):
     rig.queue._batch.append(intro)
     assert (await rig.queue.next_segment()).audio_path == intro.audio_path
     rig.runtime.intel.mark_read.assert_not_called()
+
+
+@pytest.mark.parametrize("remaining, cities, articles", [(30, 2, 2), (3, 0, 6), (3, 1, 0)])
+async def test_live_corner_limits_and_budget(rig, monkeypatch, remaining, cities, articles):
+    from discord_local_fm.core.bulletin import Bulletin
+
+    rig.radio.set_intel_enabled(True)
+    rig.radio.set_intel_corner(weather_count=cities, news_count=articles, target_parts=2)
+    weather = [
+        IntelItem(
+            category="weather", title=city, summary="今日は晴れ。",
+            source_url="https://www.jma.go.jp/forecast", source_hash=city,
+        )
+        for city in ("東京", "大阪", "名古屋")
+    ]
+    news = [
+        IntelItem(category="tech", title=f"新技術の発表{i}", summary="", source_hash=str(i))
+        for i in range(7)
+    ]
+    rig.runtime.intel.fetch.return_value = weather + news
+    expected = tuple(weather[:cities] + news[:articles])
+    enrich = AsyncMock(side_effect=list)
+    monkeypatch.setattr(rig.runtime.intel, "fetch_article_bodies", enrich)
+    parts = ("天気とニュースをお伝えします。" * 5,) * 2
+    generate = AsyncMock(return_value=Bulletin(" ".join(parts), expected, parts))
+    monkeypatch.setattr(rig.runtime.llm, "generate_news_corner", generate)
+    monkeypatch.setattr(rig.queue, "remaining", lambda: remaining)
+    timeout = Mock(wraps=asyncio.timeout)
+    monkeypatch.setattr(asyncio, "timeout", timeout)
+    await rig.station._news()
+    timeout.assert_any_call(90.0)
+    enrich.assert_awaited_once_with(expected)
+    generate.assert_awaited_once_with(DJ, list(expected), target_parts=2)
+    assert tuple(job.text for job in rig.speech) == parts
+
+
+async def test_disabled_corner_items_do_not_return_in_fallback(rig):
+    rig.radio.set_intel_enabled(True)
+    rig.radio.set_intel_corner(weather_count=0, news_count=0)
+    rig.runtime.intel.fetch.return_value = [
+        IntelItem(category="tech", title="新技術の発表", summary="", source_hash="tech")
+    ]
+    assert await rig.station._news() is None
+    assert not rig.speech
 
 
 async def test_corner_enriches_and_acks_only_after_last_part(rig, monkeypatch, tmp_path):
@@ -478,10 +541,14 @@ async def test_weather_request(rig, monkeypatch, category):
     from discord_local_fm.core.bulletin import Bulletin
 
     rig.radio.config.intel.enabled = True
+    rig.radio.set_intel_corner(weather_count=0)
     intel = rig.runtime.intel
     local = IntelItem(
-        category="weather", title="静岡", summary="今日は、晴れるでしょう。",
-        source_url="https://www.jma.go.jp/forecast", source_hash="local",
+        category="weather",
+        title="静岡",
+        summary="今日は、晴れるでしょう。",
+        source_url="https://www.jma.go.jp/forecast",
+        source_hash="local",
     )
     tech = IntelItem(category="tech", title="新技術の発表", summary="", source_hash="tech")
     intel.fetch.return_value = [tech, local.model_copy(update={"title": "東京"})]
@@ -504,8 +571,11 @@ async def test_short_weather_request_and_missing_forecast(rig, monkeypatch):
     rig.radio.config.intel.enabled = True
     rig.radio.config.intel.bulletin_mode = "short"
     local = IntelItem(
-        category="weather", title="那覇", summary="今日は、晴れるでしょう。",
-        source_url="https://www.jma.go.jp/forecast", source_hash="local",
+        category="weather",
+        title="那覇",
+        summary="今日は、晴れるでしょう。",
+        source_url="https://www.jma.go.jp/forecast",
+        source_hash="local",
     )
     intel = rig.runtime.intel
     fetch = AsyncMock(side_effect=[None, local])

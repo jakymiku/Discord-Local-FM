@@ -297,6 +297,11 @@ class LocalRadioPlayer:
                         return
                     sink.write(frame)
 
+            if segment.kind == "track":
+                log.info(
+                    "▶ 再生開始: %s",
+                    " ".join((segment.title or segment.audio_path.stem).split())[:100],
+                )
             if started := getattr(self.scheduler, "started", None):
                 started(segment)
             self._stop = stop

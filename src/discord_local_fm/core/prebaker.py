@@ -17,6 +17,7 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, Field
 
 from discord_local_fm.config import AppConfig, PrebakeConfig
+from discord_local_fm.core.catalog import record_generated
 from discord_local_fm.core.gpu_arbiter import GameModeError, GpuArbiter
 from discord_local_fm.core.llm_client import Announcement, LLMClient, TrackPlan
 from discord_local_fm.core.mixer import resolve_audio_path
@@ -231,9 +232,11 @@ class Prebaker:
         *,
         planner: Planner,
         music: Callable[[TrackRequest, str], Awaitable[Path]],
+        music_engine: Callable[[], str] = lambda: "ace",
         tts: SpeechJob,
         data_dir: Path = Path("data"),
     ) -> None:
+        self.music_engine = music_engine
         self.config, self.arbiter = config, arbiter
         self.planner, self.music, self.tts = planner, music, tts
         self.data_dir = data_dir.resolve()
@@ -310,6 +313,7 @@ class Prebaker:
                 )
                 audio = await self.music(request, track.music_caption_en)
                 path = resolve_audio_path(audio, data_dir=root).relative_to(root)
+                record_generated(root, path, request, track.title_ja, self.music_engine())
                 tracks.append(ShowSegment(kind="track", audio_path=path, title=track.title_ja))
                 await step("music", i + 1, schedule.track_count)
 

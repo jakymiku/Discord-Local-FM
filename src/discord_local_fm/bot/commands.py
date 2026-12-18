@@ -9,9 +9,11 @@ from uuid import uuid4
 import discord
 from discord import app_commands
 
+from discord_local_fm.core.controller import format_eta
+from discord_local_fm.core.intel_fetcher import clean_text
 from discord_local_fm.core.models import BatchProfile, ListenerMail, LyricsMode, TrackRequest
 
-from .discord_radio import RadioBot, reply
+from .discord_radio import RadioBot, reply, request_receipt
 from .modals import DJModal, LyricsModal, text
 
 Identifier = app_commands.Range[str, 1, 64]
@@ -121,15 +123,67 @@ class RadioCommands(app_commands.Group, name="radio", description="ローカルF
             await interaction.response.send_modal(LyricsModal(self.bot, interaction, request))
         else:
             ctrl.queue_track(request)
-            await reply(interaction, "リクエストを受け付けました。")
+            await reply(interaction, request_receipt(ctrl, request.request_id))
+
+    @app_commands.command(description="過去曲を表示・次の曲として予約")
+    @app_commands.checks.cooldown(3, 30)
+    async def library(
+        self,
+        interaction: discord.Interaction,
+        pick: app_commands.Range[int, 1, 200] | None = None,
+        page: app_commands.Range[int, 1, 50] = 1,
+    ) -> None:
+        if not await self.bot.allowed(interaction, listener=True):
+            return
+        ctrl = self.bot.controller
+        root = self.bot.scheduler.data_dir
+
+        def safe(value: str) -> str:
+            return discord.utils.escape_markdown(clean_text(value, 25))
+
+        if pick is not None:
+            try:
+                meta = ctrl.queue_library_track(pick, data_dir=root)
+            except ValueError:
+                await reply(interaction, "予約できません。過去曲一覧を再確認してください。")
+                return
+            await reply(
+                interaction,
+                f"過去曲「{safe(meta.title)}」を次の曲として予約しました（再生目安：{ctrl.library_eta()}）。",
+            )
+            return
+        start = (page - 1) * 10
+        tracks = ctrl.list_library_tracks(data_dir=root)
+        lines = []
+        for i, meta in enumerate(tracks[start : start + 10], start + 1):
+            theme = f"（お題: {safe(meta.theme)}）" if meta.theme else ""
+            lines.append(f"{i}. {safe(meta.title)}{theme} / 曲調: {safe(meta.mood)}")
+        lines.append(
+            "/radio library pick:番号 で次の曲として再生予約できます。"
+            if lines
+            else "このページに過去曲はありません。"
+        )
+        await reply(interaction, "\n".join(lines))
 
     @app_commands.command(description="リクエスト待ち一覧（先頭10件）")
     async def queue_list(self, interaction: discord.Interaction) -> None:
         if await self.bot.allowed(interaction, listener=True):
-            queue = self.bot.controller.request_queue
-            lines = [f"待ち曲：{len(queue)}件"]
-            for index, request in enumerate(queue[:10], 1):
-                lines.append(f"{index}. {request.lyrics_mode.value} / {request.duration_sec}秒")
+            queue = self.bot.controller.get_request_progress()
+            labels = {
+                "playing": "▶ 再生中",
+                "ready": "✅ 作成完了",
+                "generating": "⚙ 生成中",
+                "queued": "⏳ 生成待ち",
+            }
+            waiting = sum(row.status != "playing" for row in queue)
+            ready = sum(row.status == "ready" for row in queue)
+            lines = [f"待ち曲：{waiting}件（うち作成完了 {ready}件）"]
+            for index, row in enumerate(queue[:10], 1):
+                eta = "現在" if row.status == "playing" else format_eta(row.estimated_wait_sec)
+                lines.append(
+                    f"{index}. {labels[row.status]} / {row.lyrics_mode.value}"
+                    f" / {row.duration_sec}秒 / 再生目安：{eta}"
+                )
             await reply(interaction, "\n".join(lines))
 
     @app_commands.command(description="これから生成する曲の曲調を変更")
@@ -223,7 +277,9 @@ class RadioCommands(app_commands.Group, name="radio", description="ローカルF
     @app_commands.command(description="ニュース枠をリクエスト")
     @app_commands.describe(area="天気を聞きたい地名（例: 札幌、静岡、沖縄）")
     async def news(
-        self, interaction: discord.Interaction, category: Category | None = None,
+        self,
+        interaction: discord.Interaction,
+        category: Category | None = None,
         area: app_commands.Range[str, 1, 32] | None = None,
     ) -> None:
         if await self.bot.allowed(interaction):
@@ -245,7 +301,8 @@ class RadioCommands(app_commands.Group, name="radio", description="ローカルF
     @app_commands.command(description="再生中の音量を確認・変更")
     @app_commands.describe(level="音量（%）", delta="現在の音量からの増減（%）")
     async def volume(
-        self, interaction: discord.Interaction,
+        self,
+        interaction: discord.Interaction,
         level: app_commands.Range[int, 10, 150] | None = None,
         delta: app_commands.Range[int, -50, 50] | None = None,
     ) -> None:
@@ -265,10 +322,17 @@ class RadioCommands(app_commands.Group, name="radio", description="ローカルF
     async def status(self, interaction: discord.Interaction) -> None:
         if await self.bot.allowed(interaction, listener=True):
             state = self.bot.controller.get_status()
+            rows = self.bot.controller.get_request_progress()
+            pending = [row for row in rows if row.status != "playing"]
+            eta = format_eta(pending[0].estimated_wait_sec) if pending else "なし"
+            statuses = [row.status for row in rows]
             await reply(
                 interaction,
                 f"放送：{state.mode.value} / GPU：{state.active_gpu_slot.value}\n"
-                f"待ち曲：{state.queued_requests}件 / お便り：{state.queued_mails}件\n"
+                f"再生中 {statuses.count('playing')}件 / 作成完了 {statuses.count('ready')}件 / "
+                f"生成中 {statuses.count('generating')}件 / 生成待ち {statuses.count('queued')}件\n"
+                f"次のリクエスト再生目安：{eta}\n"
+                f"待ち曲：{len(pending)}件 / お便り：{state.queued_mails}件\n"
                 f"音量：{state.volume_percent}% / バッチ：{state.batch.profile.value}"
                 f" / 作り置き：{self.bot.bake_status}",
             )

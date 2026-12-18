@@ -7,7 +7,7 @@ from discord import ui
 
 from discord_local_fm.core.models import DJPersona, TrackRequest
 
-from .discord_radio import RadioBot, command_error, reply
+from .discord_radio import RadioBot, command_error, reply, request_receipt
 
 
 def text(value: str, limit: int, *, multiline: bool = False) -> str:
@@ -61,7 +61,7 @@ class LyricsModal(RadioModal):
         if await self.accept(interaction, listener=True):
             self.request.lyrics_text = text(self.lyrics.value, 4000, multiline=True)
             self.bot.controller.queue_track(self.request)
-            await reply(interaction, "歌詞つきのリクエストを受け付けました。")
+            await reply(interaction, request_receipt(self.bot.controller, self.request.request_id))
 
 
 class DJModal(RadioModal):

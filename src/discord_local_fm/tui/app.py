@@ -18,7 +18,7 @@ from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from discord_local_fm.config import recommended_yue2_reserve_sec, save_app_config
-from discord_local_fm.core.controller import RadioController
+from discord_local_fm.core.controller import RadioController, format_eta
 from discord_local_fm.core.models import (
     BatchProfile,
     BatchSettings,
@@ -125,11 +125,16 @@ class ChoiceDialog(ModalScreen[str | None]):
         self.dismiss(event.option_id)
 
 
+class LibraryDialog(ChoiceDialog):
+    """Pick a stable filename even when new tracks arrive."""
+
+
 class RadioApp(App[None]):
     """Shared dashboard for local preview and live services."""
 
     TITLE = "Discord Local FM"
     BINDINGS = [
+        ("k", "library", "過去曲"),
         ("left", "focus_queue", "リクエスト"),
         ("right", "focus_controls", "切り替え"),
         ("space", "choose", "決定"),
@@ -225,7 +230,7 @@ class RadioApp(App[None]):
             yield OptionList(id="controls")
         yield Static(
             "←→ 移動  ↑↓ 選択  Enter 決定  a 曲追加  d DJ  b バッチ  g ゲーム"
-            "  n スキップ  r ニュース  m 曲調  f 保存  w 地名天気"
+            "  n スキップ  r ニュース  m 曲調  f 保存  k 過去曲  w 地名天気"
             "  p 作り置き  l 保存番組  c 設定  +/- 音量  s ビジュアライザ  q 終了",
             id="keys",
         )
@@ -260,7 +265,7 @@ class RadioApp(App[None]):
         if isinstance(self.screen, ModalScreen):
             return
         status = self.controller.get_status()
-        queue = tuple((r.request_id, r.mood) for r in self.controller.request_queue)
+        queue = tuple(self.controller.get_request_progress())
         djs = tuple((k, v.name) for k, v in self.controller.djs.items())
         snapshot = (queue, status.model_dump_json(), djs)
         if snapshot != self._snapshot:
@@ -274,12 +279,23 @@ class RadioApp(App[None]):
 
     def _sync_queue(self, *, preserve: bool = False) -> None:
         queue = self.query_one("#queue", OptionList)
-        requests = self.controller.request_queue
+        requests = self.controller.get_request_progress()
+        self._displayed_requests = requests
+        labels = {
+            "playing": "▶ 再生中",
+            "ready": "✅ 作成完了",
+            "generating": "⚙ 生成中",
+            "queued": "⏳ 待ち",
+        }
+
+        def label(req):
+            theme = f" / {req.title}" if req.title != req.mood[:100] else ""
+            eta = "現在" if req.status == "playing" else format_eta(req.estimated_wait_sec)
+            return Text(f"{labels[req.status]} 再生目安：{eta}  {req.mood}{theme}")
+
         queue.border_title = f"リクエスト  {len(requests)} 件"
         selected = queue.highlighted if preserve else None
-        queue.clear_options().add_options(
-            ["＋ 曲を追加", *(Text(f"{i:02}  {req.mood}") for i, req in enumerate(requests, 1))]
-        )
+        queue.clear_options().add_options(["＋ 曲を追加", *(label(req) for req in requests)])
         queue.highlighted = min(selected if selected is not None else len(requests), len(requests))
 
     def _sync_controls(self) -> None:
@@ -333,6 +349,32 @@ class RadioApp(App[None]):
             lambda _: self._sync_controls(),
         )
 
+    def action_library(self) -> None:
+        root = self.data_dir or self.controller.data_dir
+        tracks = self.controller.list_library_tracks(data_dir=root)
+        if not tracks:
+            self.notify("過去曲がありません。")
+            return
+
+        def reserve(key: str | None) -> None:
+            if key is None:
+                return
+            try:
+                meta = self.controller.queue_library_track(tracks[int(key)].filename, data_dir=root)
+            except ValueError:
+                self.notify("予約できません。放送状態と曲を確認してください。")
+                return
+            self.notify(
+                f"「{meta.title}」を予約しました（再生目安：{self.controller.library_eta()}）。",
+                markup=False,
+            )
+
+        choices = [
+            (str(i), f"{m.title}（お題：{m.theme or 'なし'}） / 曲調：{m.mood}")
+            for i, m in enumerate(tracks)
+        ]
+        self.push_screen(LibraryDialog("過去曲", choices), reserve)
+
     def action_focus_queue(self) -> None:
         self.query_one("#queue").focus()
 
@@ -347,8 +389,8 @@ class RadioApp(App[None]):
     def select_track(self, event: OptionList.OptionSelected) -> None:
         if event.option_index == 0:
             self.action_add()
-        elif event.option_index <= len(self.controller.request_queue):
-            track = self.controller.request_queue[event.option_index - 1]
+        elif event.option_index <= len(self._displayed_requests):
+            track = self._displayed_requests[event.option_index - 1]
             self.notify(f"{track.mood}\n{track.duration_sec}秒 / {track.requester}", markup=False)
 
     @on(OptionList.OptionSelected, "#controls")
@@ -679,6 +721,9 @@ class AdminDialog(ConfigDialog):
 
 
 class SettingsDialog(ConfigDialog):
+    _modes = {"corner": "たっぷり要約 (corner)", "short": "短い速報 (short)"}
+    _parts = {1: "1 (短め)", 2: "2 (標準)", 3: "3 (約2分)", 4: "4 (たっぷり)"}
+
     def options(self):
         cfg = self.controller.config
         gpu, discord = cfg.gpu, cfg.discord
@@ -701,6 +746,10 @@ class SettingsDialog(ConfigDialog):
             ("idle", f"無人 VC 自動退出  {str(idle) + '秒' if idle else '無効'}"),
             ("volume", f"初期音量  {discord.default_volume_percent}%"),
             ("estimate", f"YuE2 予備時間 {gpu.yue2_live_reserve_sec:g}秒 ／ 推奨 {estimate:.1f}秒"),
+            ("mode", f"ニュース形式  {self._modes[cfg.intel.bulletin_mode]}"),
+            ("weather", f"天気の地点数  {cfg.intel.corner_max_weather} 都市"),
+            ("news", f"ニュース件数  {cfg.intel.corner_max_news} 件"),
+            ("parts", f"コーナー長さ  {self._parts[cfg.intel.corner_target_parts]}"),
         ]
 
     @on(OptionList.OptionSelected)
@@ -722,6 +771,14 @@ class SettingsDialog(ConfigDialog):
                 choices = [(str(n), f"{n}秒" if n else "無効") for n in (30, 60, 180, 0)]
             elif key == "volume":
                 choices = [(str(n), f"{n}%") for n in (50, 70, 85, 100)]
+            elif key == "mode":
+                choices = list(self._modes.items())
+            elif key == "weather":
+                choices = [(str(n), f"{n} 都市") for n in (0, 1, 2, 3, 5)]
+            elif key == "news":
+                choices = [(str(n), f"{n} 件") for n in (0, 1, 2, 4, 6)]
+            elif key == "parts":
+                choices = [(str(n), label) for n, label in self._parts.items()]
             else:
                 choices = [("apply", "推奨値を適用")]
             self.app.push_screen(
@@ -740,6 +797,14 @@ class SettingsDialog(ConfigDialog):
             self.controller.set_idle_disconnect(int(value))
         elif key == "volume":
             self.controller.set_default_volume(int(value))
+        elif key == "mode":
+            self.controller.set_intel_corner(mode=value)
+        elif key == "weather":
+            self.controller.set_intel_corner(weather_count=int(value))
+        elif key == "news":
+            self.controller.set_intel_corner(news_count=int(value))
+        elif key == "parts":
+            self.controller.set_intel_corner(target_parts=int(value))
         else:
             self.controller.apply_yue2_reserve()
         self.save()

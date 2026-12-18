@@ -5,15 +5,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
-from discord_local_fm.core.controller import RadioController
+from discord_local_fm.core.catalog import load_track_catalog
+from discord_local_fm.core.controller import RadioController, format_eta, progress_row
 from discord_local_fm.core.mixer import resolve_audio_path, track_candidates
 from discord_local_fm.core.models import (
     BatchSettings,
     RadioMode,
+    RequestProgress,
     ShowManifest,
     ShowSegment,
     TrackRequest,
@@ -66,6 +69,53 @@ class Scheduler:
         self._show: ShowManifest | None = None
         self._show_index = 0
 
+        self._generating_request: tuple[TrackRequest, float] | None = None
+        self.generating_yue2: bool | None = None
+        # Segment identity distinguishes repeated reservations of the same file.
+        self._ready_requests: dict[int, TrackRequest] = {}
+        self._library: dict[int, int] = {}
+        self._playing_request: tuple[Path, TrackRequest] | None = None
+        self._durations: dict[Path, float] = {}
+        controller.data_dir = data_dir
+        controller.set_library_handler(self.enqueue_library_track)
+        controller.set_progress_provider(self.request_progress)
+        controller.remaining = lambda: self.remaining()
+
+    def remaining(self) -> float | None:
+        return None
+
+    def played(self, segment: ShowSegment) -> None:
+        self._playing_request = None
+
+    def enqueue_library_track(self, path: Path, title: str) -> ShowSegment:
+        item = self._checked(ShowSegment(kind="track", audio_path=path, title=title))
+        meta = load_track_catalog(self.data_dir).get(item.audio_path.name)
+        self._library[id(item)] = meta.duration_sec if meta else 165
+        self._priority.appendleft(item)
+        return item
+
+    def request_progress(self) -> list[RequestProgress]:
+        rows = []
+        if self._playing_request:
+            rows.append(progress_row(self._playing_request[1], "playing", 0))
+        wait = self.remaining() or 0
+        producer_free = 0
+        for item in self._priority:
+            producer_free = wait
+            req = self._ready_requests.get(id(item))
+            if req:
+                rows.append(progress_row(req, "ready", wait))
+            fallback = (
+                self.controller.config.discord.default_track_duration
+                if item.kind == "track"
+                else 15
+            )
+            duration = self._durations.get(item.audio_path, req.duration_sec if req else fallback)
+            wait += self._library.get(id(item), duration)
+        return rows + self.controller.pending_progress(
+            wait, self._generating_request, self.generating_yue2, producer_free=producer_free
+        )
+
     @property
     def _realtime(self) -> bool:
         return self.controller.state.mode == RadioMode.REALTIME
@@ -83,8 +133,10 @@ class Scheduler:
     async def _prepare_priority(self) -> None:
         interval = self.controller.config.discord.news_interval_tracks
         periodic = self.controller.state.batch.announcements_per_batch > 0
-        if self._news_producer and (
-            self._manual_news or (periodic and self._since_news >= interval)
+        if (
+            self._news_producer
+            and not (self.controller.request_queue and self._request_producer)
+            and (self._manual_news or (periodic and self._since_news >= interval))
         ):
             self._manual_news = False
             self._since_news = 0
@@ -104,15 +156,29 @@ class Scheduler:
             req = requests[0]
             theme = req.lyrics_theme or req.mood
             intro = f"{req.requester}さんからのリクエスト。テーマは「{theme}」です。"
-            voice, track = await self._request_producer(req, intro)
+            self._generating_request = (req, time.monotonic())
+            log.info("⚙ リクエスト生成中")
+            try:
+                voice, track = await self._request_producer(req, intro)
+            finally:
+                self._generating_request = None
+                self.generating_yue2 = None
             if not self._realtime or not requests or requests[0] is not req:
                 return
             if voice.kind != "announcement" or track.kind != "track":
                 raise ValueError("Expected an announcement and a requested track")
             # Only consume the request when both files are ready and safe.
-            self._priority.extend((self._checked(voice), self._checked(track)))
+            voice, track = self._checked(voice), self._checked(track)
+            self._priority.extend((voice, track))
+            self._ready_requests[id(track)] = req
             requests.pop(0)
             self.controller.get_status()
+            eta = next(
+                row.estimated_wait_sec
+                for row in self.request_progress()
+                if row.status == "ready" and row.request_id == req.request_id
+            )
+            log.info("✅ リクエスト作成完了（再生目安: %s）", format_eta(eta))
 
     async def prefetch(self) -> None:
         """Prepare at most one automatic batch plus one priority slot. Never double-submit."""
@@ -173,15 +239,25 @@ class Scheduler:
         def order(path: Path) -> tuple[int, str]:
             return self._last_played.get(path, -1), path.name
 
+        catalog = load_track_catalog(self.data_dir)
         for path in sorted(track_candidates(self.data_dir), key=order):
             try:
-                return self._checked(ShowSegment(kind="track", audio_path=path, title=path.stem))
+                meta = catalog.get(path.name)
+                return self._checked(
+                    ShowSegment(
+                        kind="track", audio_path=path, title=meta.title if meta else path.stem
+                    )
+                )
             except ValueError:
                 continue
         return None
 
     def _take_ready(self) -> ShowSegment | None:
         while self._priority or self._batch:
+            if not self._realtime and (
+                not self._priority or id(self._priority[0]) not in self._library
+            ):
+                return None
             if self._priority:
                 item = self._priority.popleft()
             else:
@@ -191,24 +267,31 @@ class Scheduler:
                     and not self.controller.state.batch.announcements_per_batch
                 ):
                     continue
+            self._library.pop(id(item), None)
+            req = self._ready_requests.pop(id(item), None)
             try:
                 checked = self._checked(item)
             except ValueError:
                 continue
             if checked.kind == "news" and self._batch and self._batch[0].kind == "announcement":
                 self._batch.popleft()  # Substitute only if the bulletin can actually play.
+            if req:
+                self._playing_request = (checked.audio_path, req)
             return checked
         return None
 
     def _available(self) -> ShowSegment | None:
         state = self.controller.state
+        if ready := self._take_ready():
+            return ready
         if state.mode == RadioMode.GAMEMODE and state.active_show_id is not None:
             return self._from_show(state.active_show_id) or self._repeat()
         self._show = None
-        return (self._take_ready() if self._realtime else None) or self._repeat()
+        return self._repeat()
 
     async def next_segment(self) -> ShowSegment | None:
         """Advance playout. Return None if no safe, playable local source is available."""
+        self._playing_request = None
         item = self._available()
         if item is None and self._realtime and not self._producing.locked():
             await self.prefetch()
