@@ -1,6 +1,7 @@
 """Compose short bulletins from vetted, extractive source sentences."""
 
 import re
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -47,6 +48,7 @@ class BulletinCandidate:
 class Bulletin:
     text: str
     items: tuple[IntelItem, ...]
+    parts: tuple[str, ...] = ()
 
 
 def _parts(raw: str) -> list[str]:
@@ -72,6 +74,76 @@ def _priority(text: str) -> int:
     if re.search(r"大雨|大雪|暴風|運休", text):
         return 2
     return int(bool(re.search(r"雨|雪|雷", text)))
+
+
+def _round_robin(groups: dict[str, deque[IntelItem]], limit: int) -> list[IntelItem]:
+    selected = []
+    while len(selected) < limit and any(groups.values()):
+        for group in groups.values():
+            if group:
+                selected.append(group.popleft())
+                if len(selected) == limit:
+                    break
+    return selected
+
+
+def _area(item: IntelItem) -> str:
+    # The first two digits group JMA offices by prefecture, including Hokkaido.
+    code = re.search(r"/(\d{2})\d{4}\.json$", item.source_url or "")
+    if code:
+        return code[1]
+    if re.match(
+        r"北海道|宗谷|上川|留萌|網走|北見|紋別|釧路|根室|十勝|胆振|日高|石狩|空知|後志|渡島|檜山",
+        item.title,
+    ):
+        return "01"
+    prefecture = re.match(r"東京都|京都府|大阪府|.{2,3}?県", item.title)
+    return prefecture[0] if prefecture else item.title
+
+
+def select_corner_items(
+    items: Sequence[IntelItem], *, category: str | None = None,
+    max_weather: int = 3, max_traffic: int = 2, max_news: int = 4,
+) -> tuple[IntelItem, ...]:
+    weather, traffic = [], []
+    news = {key: deque() for key in ("general", "tech", "game", "ai")}
+    for item in items:
+        if category is not None and category != item.category:
+            continue
+        text = f"{item.title} {item.summary}"
+        if _INSTRUCTION.search(text):
+            continue
+        if item.category in news:
+            if clean_text(item.title, 120):
+                news[item.category].append(item)
+            continue
+        try:
+            url = urlsplit(item.source_url or "")
+        except ValueError:
+            continue
+        if url.scheme != "https" or url.username is not None:
+            continue
+        if item.category == "weather":
+            if url.hostname == "www.jma.go.jp" and item.summary.strip():
+                weather.append(item)
+        elif url.hostname in _TRAFFIC_HOSTS.get(item.category, ()):
+            age = datetime.now(tz=item.fetched_at.tzinfo) - item.fetched_at
+            if (
+                0 <= age.total_seconds() <= 900
+                and not _UNCERTAIN.search(text)
+                and _MAJOR.search(text)
+                and re.search(r"線|高速|道|IC|JCT", text)
+            ):
+                traffic.append(item)
+
+    areas: dict[str, deque[IntelItem]] = {}
+    for item in sorted(weather, key=lambda i: _priority(i.summary), reverse=True):
+        areas.setdefault(_area(item), deque()).append(item)
+    return (
+        *_round_robin(areas, max_weather),
+        *traffic[:max(0, max_traffic)],
+        *_round_robin(news, max_news),
+    )
 
 
 def _candidate(item: IntelItem) -> BulletinCandidate | None:

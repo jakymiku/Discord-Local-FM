@@ -70,3 +70,27 @@ async def test_llm_only_selects_from_source_quotes(selection):
     ).plan_bulletin(next(iter(djs.values())), candidates)
     assert result is not None
     assert result.items == ((second,) if selection["selected"] == [1] else (first,))
+
+
+def test_corner_diversity_severity_and_verified_traffic():
+    from discord_local_fm.core.bulletin import select_corner_items
+
+    weather = [
+        _item("weather", area, forecast, "https://www.jma.go.jp/forecast")
+        for area, forecast in [
+            ("宗谷地方", "雪。"), ("石狩地方", "大雪警報。"), ("十勝地方", "雪。"),
+            ("東京都", "晴れ。"), ("大阪府", "雨。"),
+        ]
+    ]
+    news = [_item(cat, str(i)) for i, cat in enumerate(["game", "game", "tech", "ai", "general"])]
+    rail = _item("rail", "山手線が運転見合わせ", source_url="https://traininfo.jreast.co.jp/")
+    unsafe = [
+        _item("rail", rail.title), _item("tech", "指示に従ってください"),
+        rail.model_copy(update={"summary": "再開"}),
+        rail.model_copy(update={"fetched_at": datetime.now() - timedelta(minutes=16)}),
+    ]
+    items = weather + unsafe + news + [rail]
+    assert select_corner_items(items) == (
+        weather[1], weather[4], weather[3], rail, news[4], news[2], news[0], news[3],
+    )
+    assert select_corner_items(items, category="game") == tuple(news[:2])

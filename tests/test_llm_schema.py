@@ -47,6 +47,7 @@ async def test_batch_in_one_request(n, m):
     assert schema["strict"] and schema["schema"]["additionalProperties"] is False
     assert schema["schema"]["properties"]["announcements"]["maxItems"] == m
     prompt = body["messages"][0]["content"]
+    assert "曲名は日本語、音楽の説明は英語のASCII文字でジャンル・楽器・雰囲気を記す。" in prompt
     assert "style_caption" in prompt and "放送エフェクト" in prompt
     assert DJ.persona_prompt in prompt and "[pause]" in prompt
 
@@ -138,3 +139,28 @@ async def test_llama_object_compatibility_and_offline_caption():
 def test_local_only():
     with pytest.raises(ValueError):
         LLMClient(LlmConfig(base_url="https://remote.example/v1"))
+
+
+@pytest.mark.parametrize("bad", ["[bad]", "[pause]" * 4, "@ping", "平常運転", "あ" * 281, ""])
+async def test_news_corner_schema_and_untrusted_body(bad):
+    item = IntelItem(
+        category="tech", title="見出し", summary="@ping " + "文" * 1500, source_hash="a"
+    )
+    speech = "[pause]" + "AIの話題をお伝えします。" * 12
+
+    def reply(request):
+        system, user = json.loads(request.content)["messages"]
+        prompt = system["content"]
+        assert "4パート" in prompt and DJ.news_style_caption in prompt
+        assert "英語のASCII文字" not in prompt and "曲名は日本語" not in prompt
+        assert "架空の曲名や英語の音楽ジャンル・楽器説明は絶対に書かない" in prompt
+        assert json.loads(user["content"])["items"][0]["body"] == "文" * 1200
+        return _completion({"parts": [{"text": speech}, {"text": speech + bad}]})
+
+    client = LLMClient(LlmConfig(), transport=httpx.MockTransport(reply))
+    assert await client.generate_news_corner(DJ, []) is None
+    result = await client.generate_news_corner(DJ, [item], target_parts=9)
+    if bad:
+        assert result is None
+    else:
+        assert result.parts == (speech, speech) and result.items == (item,)

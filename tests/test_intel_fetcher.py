@@ -157,3 +157,76 @@ def test_runtime_enables_lightpanda_only_with_both_switches(tmp_path):
     binary.write_bytes(b"fixture-only")
     cfg.intel.lightpanda_bin = str(binary)
     assert callable(build_local_runtime(cfg, {}, data_dir=tmp_path).intel._render)
+
+
+async def test_article_links_encodings_and_request_boundaries(tmp_path):
+    from discord_local_fm.core.intel_fetcher import _parse, _Source
+
+    source = _Source("game", "rss", "https://www.4gamer.net/rss/index.xml")
+    base = "https://www.4gamer.net/"
+    first, second, rejected = _parse(source, f"""
+        <feed>
+        <item><title>記事</title><link>{base}one</link></item>
+        <entry><title>続報</title><link href="{base}two"/></entry>
+        <entry><title>不正</title><link href="https://www.4gamer.net.evil.org/a"/></entry>
+        </feed>""")
+    assert rejected.source_url == source.url
+    blocked = [rejected] + [first.model_copy(update={"source_url": link}) for link in (
+        "http://www.4gamer.net/test", "https://www.itmedia.co.jp/test", base,
+        "https://www.4gamer.net@localhost/private", None,
+    )]
+    calls = []
+    body = "日本語の記事です。" * 50
+
+    def respond(request):
+        calls.append(str(request.url))
+        if request.url.path == "/two":
+            return httpx.Response(200, text=f'<meta name="description" content="{body}"/>')
+        html = f"<article><nav>メニュー</nav><p>{body}</p><aside>広告</aside></article>"
+        return httpx.Response(200, content=html.encode("cp932"))
+
+    fetcher = IntelFetcher(
+        IntelConfig(), cache_dir=tmp_path, transport=httpx.MockTransport(respond)
+    )
+    result = await fetcher.fetch_article_bodies([first, *blocked, second])
+    assert sorted(calls) == [base + "one", base + "two"]
+    assert result[0].summary == result[-1].summary == body
+    assert result[1:-1] == blocked and not first.summary
+
+
+async def test_article_failures_are_bounded_and_keep_originals(tmp_path):
+    from discord_local_fm.core.models import IntelItem
+
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        if request.url.path == "/redirect":
+            return httpx.Response(302, headers={"Location": "https://localhost/private"})
+        if request.url.path == "/large":
+            return httpx.Response(200, content=b"<p>" + b"a" * 524288 + b"</p>")
+        raise httpx.ReadTimeout("offline")
+
+    items = [
+        IntelItem(
+            category="general", title=path, summary="概要", source_hash=path,
+            source_url=f"https://news.yahoo.co.jp/{path}",
+        )
+        for path in ("redirect", "large", "timeout", "over-budget")
+    ]
+    fetcher = IntelFetcher(
+        IntelConfig(), cache_dir=tmp_path, transport=httpx.MockTransport(respond)
+    )
+    assert await fetcher.fetch_article_bodies(items, max_articles=3) == items
+    assert sorted(calls) == ["/large", "/redirect", "/timeout"]
+
+
+def test_long_jma_forecast_keeps_dated_and_background_paragraphs():
+    import json
+
+    from discord_local_fm.core.intel_fetcher import _parse, _Source
+
+    forecast = "今日は、" + "晴れの見込みです。" * 60
+    data = json.dumps({"targetArea": "東京", "text": "気圧配置です。\n" + forecast})
+    source = _Source("weather", "forecast", "https://www.jma.go.jp/130000.json")
+    assert _parse(source, data)[0].summary == forecast + " 気圧配置です。"

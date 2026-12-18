@@ -3,7 +3,7 @@
 import asyncio
 import wave
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 
@@ -298,6 +298,7 @@ async def test_yue2_live_uses_only_buffer_with_opt_in(
 ):
     gpu = rig.radio.config.gpu
     gpu.yue2_enabled, gpu.yue2_live = enabled, live
+    gpu.yue2_policy = "always"
     monkeypatch.setattr(rig.queue, "remaining", lambda: runway)
     generate = AsyncMock(return_value=wav(rig.station.data_dir / "tracks" / "next.wav"))
     monkeypatch.setattr(rig.runtime.music, "generate", generate)
@@ -311,13 +312,70 @@ async def test_yue2_live_uses_only_buffer_with_opt_in(
 async def test_yue2_prebake_opt_in_independent_of_live(rig, monkeypatch, prebake, expected):
     gpu = rig.radio.config.gpu
     gpu.yue2_enabled, gpu.yue2_prebake = True, prebake
+    gpu.yue2_policy = "always"
     generate = AsyncMock()
     monkeypatch.setattr(rig.runtime.music, "generate", generate)
     await rig.station._prebake_music(TrackRequest(request_id="test", mood="jazz"), "jazz")
     assert generate.await_args.kwargs.get("use_yue2", False) is expected
 
 
+@pytest.mark.parametrize("prebake", [False, True])
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [
+        ("alternate", [False, True, True, True, False, True]),
+        ("vocals_only", [False, True, False, True, False, False]),
+        ("always", [True] * 6),
+    ],
+)
+async def test_yue2_selection_with_interleaved_vocals(
+    rig, monkeypatch, prebake, policy, expected
+):
+    gpu = rig.radio.config.gpu
+    gpu.yue2_enabled = gpu.yue2_live = gpu.yue2_prebake = True
+    assert gpu.yue2_policy == "alternate"
+    gpu.yue2_policy = policy
+    monkeypatch.setattr(rig.queue, "remaining", lambda: 90.0)
+    generate = AsyncMock(return_value=wav(rig.station.data_dir / "tracks" / "next.wav"))
+    monkeypatch.setattr(rig.runtime.music, "generate", generate)
+    song = TrackRequest(request_id="song", mood="jazz")
+    auto = TrackRequest(request_id="auto", mood="jazz", lyrics_mode=LyricsMode.AUTO)
+    custom = TrackRequest(
+        request_id="custom", mood="jazz", lyrics_mode=LyricsMode.CUSTOM, lyrics_text=LYRICS
+    )
+    for req, use in zip((song, auto, song, custom, song, song), expected, strict=True):
+        if prebake:
+            await rig.station._prebake_music(req, "jazz")
+        else:
+            await rig.station._track(req, "jazz", "Next")
+        options = {"use_yue2": True} if use else {}
+        if use and not prebake:
+            options["yue2_deadline"] = ANY
+        generate.assert_awaited_with(req, "jazz", lyrics=None, **options)
+
+
+@pytest.mark.parametrize("mode", [LyricsMode.AUTO, LyricsMode.CUSTOM])
+async def test_yue2_idle_vocals_and_short_buffer_preserve_next_turn(rig, monkeypatch, mode):
+    gpu = rig.radio.config.gpu
+    gpu.yue2_enabled = gpu.yue2_live = True
+    song = TrackRequest(request_id="song", mood="jazz")
+    vocal = TrackRequest(
+        request_id="voice", mood="jazz", lyrics_mode=mode,
+        lyrics_text=LYRICS if mode == LyricsMode.CUSTOM else None,
+    )
+    generate = AsyncMock(return_value=wav(rig.station.data_dir / "tracks" / "next.wav"))
+    monkeypatch.setattr(rig.runtime.music, "generate", generate)
+    choose = rig.station._choose_yue2
+    assert not choose(song, prebake=False, remaining=90)[0]
+    await rig.station._track(vocal, "jazz", "Next")
+    generate.assert_awaited_once_with(vocal, "jazz", lyrics=None, use_yue2=True)
+    assert choose(vocal, prebake=False, remaining=10) == (False, None)
+    assert choose(song, prebake=False, remaining=gpu.yue2_live_reserve_sec) == (False, None)
+    assert choose(song, prebake=False, remaining=90)[0]
+
+
 async def test_fm_bulletin_uses_llm_runway_and_only_acks_on_air_items(rig, monkeypatch):
+    rig.radio.config.intel.bulletin_mode = "short"
     items = [
         IntelItem(category="game", title="新作ゲーム発表", summary="", source_hash="a"),
         IntelItem(
@@ -373,3 +431,40 @@ async def test_stale_traffic_does_not_replace_ready_intro(rig, tmp_path):
     rig.queue._batch.append(intro)
     assert (await rig.queue.next_segment()).audio_path == intro.audio_path
     rig.runtime.intel.mark_read.assert_not_called()
+
+
+async def test_corner_enriches_and_acks_only_after_last_part(rig, monkeypatch, tmp_path):
+    from discord_local_fm.core.bulletin import Bulletin
+
+    rig.radio.config.intel.enabled = True
+    intel = rig.runtime.intel
+    item = IntelItem(category="tech", title="新技術の発表", summary="", source_hash="new")
+    intel.fetch.return_value = [item]
+    full = item.model_copy(update={"summary": "新しい技術の詳しい解説。" * 30})
+    monkeypatch.setattr(intel, "fetch_article_bodies", AsyncMock(return_value=[full]))
+    parts = ("あ" * 280, "新しい技術についてお伝えします。" * 10, "い" * 50)
+    corner = Bulletin(" ".join(parts), (full,), parts)
+    long_parts = ("あ" * 281, parts[1])
+    oversized = Bulletin(" ".join(long_parts), (full,), long_parts)
+    generate = AsyncMock(side_effect=[corner, RuntimeError("offline"), oversized])
+    monkeypatch.setattr(rig.runtime.llm, "generate_news_corner", generate)
+    bed = wav(tmp_path / "tracks" / "bed.wav")
+    rig.queue.current_bed = bed
+    rig.queue.request_news()
+    await rig.queue.prefetch()
+    intel.fetch_article_bodies.assert_awaited_once_with((item,))
+    generate.assert_awaited_once_with(DJ, [full], target_parts=3)
+    assert rig.events == ["llm", "ref", "tts", "tts", "tts"]
+    assert tuple(job.text for job in rig.speech) == parts
+    for _ in parts:
+        segment = await rig.queue.next_segment()
+        assert segment.kind == "news" and segment.bgm_path == bed
+        rig.queue.started(segment)
+        assert rig.queue.on_air_hashes == {"new"}
+        intel.mark_read.assert_not_called()
+        rig.queue.played(segment)
+    intel.mark_read.assert_called_once_with(full)
+    for _ in range(2):
+        fallback = await rig.station._news()
+        assert fallback.kind == "news" and item.title in rig.speech[-1].text
+        assert len(rig.speech[-1].text) <= 150

@@ -21,7 +21,7 @@ from discord_local_fm.core.models import (
 
 BatchProducer = Callable[[BatchSettings], Awaitable[Sequence[ShowSegment]]]
 RequestProducer = Callable[[TrackRequest, str], Awaitable[tuple[ShowSegment, ShowSegment]]]
-NewsProducer = Callable[[], Awaitable[ShowSegment | None]]
+NewsProducer = Callable[[], Awaitable[ShowSegment | Sequence[ShowSegment] | None]]
 ShowLoader = Callable[[str], ShowManifest]
 
 log = logging.getLogger(__name__)
@@ -91,10 +91,12 @@ class Scheduler:
             news = await self._news_producer()
             if not self._realtime:
                 return
-            if news is not None:
-                if news.kind != "news":
+            if news:
+                parts = (news,) if isinstance(news, ShowSegment) else news
+                if any(item.kind != "news" for item in parts):
                     raise ValueError("Expected a news segment")
-                self._priority.append(self._checked(news))
+                # Validate every path before committing any part of the corner.
+                self._priority.extend([self._checked(item) for item in parts])
                 return
 
         requests = self.controller.request_queue

@@ -42,6 +42,7 @@ class GpuConfig(BaseModel):
     yue2_enabled: bool = False
     yue2_prebake: bool = False
     yue2_live: bool = False
+    yue2_policy: Literal["alternate", "always", "vocals_only"] = "alternate"
     yue2_bin: Path | None = None
     yue2_model_path: Path | None = None
     yue2_vae_path: Path | None = None
@@ -79,6 +80,8 @@ class PrebakeConfig(BaseModel):
 
 class IntelConfig(BaseModel):
     enabled: bool = False
+    bulletin_mode: Literal["corner", "short"] = "corner"
+    corner_target_parts: int = Field(default=3, ge=1, le=4)
     rustxng_url: str = "http://127.0.0.1:29483"
     lightpanda_bin: str = "lightpanda"
     lightpanda_enabled: bool = False

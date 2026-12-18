@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from discord_local_fm.config import AppConfig
-from discord_local_fm.core.bulletin import build_bulletin, render_bulletin
+from discord_local_fm.core.bulletin import build_bulletin, render_bulletin, select_corner_items
 from discord_local_fm.core.controller import RadioController
 from discord_local_fm.core.gpu_arbiter import GameModeError
 from discord_local_fm.core.intel_fetcher import clean_text
@@ -47,6 +47,7 @@ class LiveScheduler(Scheduler):
         self._deadline: float | None = None
         self._durations: dict[Path, float] = {}
         self._bulletins: dict[Path, tuple[IntelItem, ...]] = {}
+        self._nonfinal: set[Path] = set()
         self.current_bed: Path | None = None
         self.news_category: str | None = None
         self.on_air_hashes: frozenset[str] = frozenset()
@@ -66,6 +67,10 @@ class LiveScheduler(Scheduler):
             oldest = next(iter(self._durations))
             del self._durations[oldest]
             self._bulletins.pop(oldest, None)
+            self._nonfinal.discard(oldest)
+
+    def defer_ack(self, segment: ShowSegment) -> None:
+        self._nonfinal.add(segment.audio_path)
 
     def _checked(self, segment: ShowSegment) -> ShowSegment:
         if segment.kind == "news":
@@ -98,7 +103,11 @@ class LiveScheduler(Scheduler):
         self._deadline = None
         self.on_air_hashes = frozenset()
         if segment.kind == "news":
-            for item in self._bulletins.pop(segment.audio_path, ()):
+            items = self._bulletins.pop(segment.audio_path, ())
+            if segment.audio_path in self._nonfinal:
+                self._nonfinal.remove(segment.audio_path)
+                return
+            for item in items:
                 self._intel.mark_read(item)
 
 
@@ -109,6 +118,7 @@ class Station:
         self.runtime = runtime
         self.controller: RadioController = runtime.controller
         self.data_dir = data_dir
+        self._yue2_next_instrumental: bool = False
         config = self.controller.config
         self._session = LLMSession(config.llm, self.controller.gpu, client=runtime.llm)
         self._baker = Prebaker(
@@ -159,11 +169,38 @@ class Station:
             minutes=minutes,
         )
 
+    def _choose_yue2(
+        self, req: TrackRequest, *, prebake: bool, remaining: float | None = None
+    ) -> tuple[bool, float | None]:
+        gpu = self.controller.config.gpu
+        if not gpu.yue2_enabled or not (gpu.yue2_prebake if prebake else gpu.yue2_live):
+            return False, None
+
+        has_vocals = req.lyrics_mode != LyricsMode.INSTRUMENTAL
+        deadline = None
+        if not prebake:
+            if remaining is None:
+                if not has_vocals:
+                    return False, None
+            elif remaining <= gpu.yue2_live_reserve_sec:
+                return False, None
+            else:
+                deadline = time.monotonic() + remaining - gpu.yue2_live_reserve_sec
+
+        if has_vocals or gpu.yue2_policy == "always":
+            return True, deadline
+        if gpu.yue2_policy == "vocals_only":
+            return False, deadline
+
+        use = self._yue2_next_instrumental
+        self._yue2_next_instrumental = not use
+        return use, deadline
+
     async def _prebake_music(
         self, req: TrackRequest, caption: str, *, lyrics: str | None = None
     ) -> Path:
-        gpu = self.controller.config.gpu
-        if gpu.yue2_enabled and gpu.yue2_prebake:
+        use, _ = self._choose_yue2(req, prebake=True)
+        if use:
             return await self.runtime.music.generate(req, caption, lyrics=lyrics, use_yue2=True)
         return await self.runtime.music.generate(req, caption, lyrics=lyrics)
 
@@ -171,17 +208,14 @@ class Station:
         self, req: TrackRequest, caption: str, title: str, lyrics: str | None = None
     ) -> ShowSegment:
         self._live()
-        gpu = self.controller.config.gpu
-        now = time.monotonic()
         remaining = self.scheduler.remaining()
-        if (
-            gpu.yue2_enabled and gpu.yue2_live
-            and remaining is not None and remaining > gpu.yue2_live_reserve_sec
-        ):
+        use, deadline = self._choose_yue2(req, prebake=False, remaining=remaining)
+        if use and deadline is not None:
             path = await self.runtime.music.generate(
-                req, caption, lyrics=lyrics, use_yue2=True,
-                yue2_deadline=now + remaining - gpu.yue2_live_reserve_sec,
+                req, caption, lyrics=lyrics, use_yue2=True, yue2_deadline=deadline
             )
+        elif use:
+            path = await self.runtime.music.generate(req, caption, lyrics=lyrics, use_yue2=True)
         else:
             path = await self.runtime.music.generate(req, caption, lyrics=lyrics)
         path = resolve_audio_path(path, data_dir=self.data_dir)
@@ -277,48 +311,68 @@ class Station:
             self.controller.get_status()
         return segments
 
-    async def _news(self) -> ShowSegment | None:
+    async def _news(self) -> ShowSegment | list[ShowSegment] | None:
         self._live()
         category, self.scheduler.news_category = self.scheduler.news_category, None
-        if not self.controller.config.intel.enabled:
+        config = self.controller.config.intel
+        if not config.enabled:
             return None
         items = await self.runtime.intel.fetch()
         self._live()
-        candidates = build_bulletin(
-            [item for item in items if item.source_hash not in self.scheduler.on_air_hashes],
-            category=category,
-        )
+        items = [item for item in items if item.source_hash not in self.scheduler.on_air_hashes]
+        candidates = build_bulletin(items, category=category)
         bulletin = render_bulletin(candidates)
-        if bulletin is None:
+        short = config.bulletin_mode == "short"
+        corner = () if short else select_corner_items(items, category=category)
+        if not corner and bulletin is None:
             return None
         dj = self._dj()
-        # Leave room to render speech; if nothing is on air, use the fast grounded
-        # template rather than add a cold LLM start before playback can resume.
         remaining = self.scheduler.remaining()
         margin = self.controller.config.gpu.tts_safety_margin_sec
-        budget = min(30.0, remaining - margin) if remaining is not None else 0.0
-        if budget >= 5:
-            try:
+        try:
+            if corner and (remaining is None or remaining - margin >= 20):
+                budget = 90.0 if remaining is None else min(90.0, remaining - margin)
                 async with asyncio.timeout(budget):
+                    self._live()
+                    enriched = await self.runtime.intel.fetch_article_bodies(corner)
+                    self._live()
+                    planned = await self._session.run(
+                        lambda client: client.generate_news_corner(
+                            dj, enriched, target_parts=config.corner_target_parts
+                        )
+                    )
+                # The wire schema is more permissive than the live clip budget.
+                # Only an explicit one-part target may air a single generated clip.
+                if (
+                    planned
+                    and min(2, config.corner_target_parts) <= len(planned.parts) <= 4
+                    and all(50 <= len(part) <= 280 for part in planned.parts)
+                ):
+                    bulletin = planned
+            elif short and remaining is not None and remaining - margin >= 5:
+                async with asyncio.timeout(min(30.0, remaining - margin)):
                     planned = await self._session.run(
                         lambda client: client.plan_bulletin(dj, candidates)
                     )
-                if planned is not None:
-                    bulletin = planned
-            except (OSError, RuntimeError, TimeoutError, ValueError):
-                # Service missing, late or temporarily unavailable: retain the
-                # original grounded wording. Cancellation is not swallowed.
-                self._live()
+                bulletin = planned or bulletin
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            pass  # Retain the extractive fallback. Cancellation still propagates.
         self._live()
+        if bulletin is None:
+            return None
         bed = self.scheduler.current_bed
         if bed is not None:
             try:
                 bed = resolve_audio_path(bed, data_dir=self.data_dir)
             except ValueError:
                 bed = None
-        return await self._speak(
-            dj, bulletin.text, dj.news_style_caption, bed, bulletin=bulletin.items
-        )
+        segments = [
+            await self._speak(dj, text, dj.news_style_caption, bed, bulletin=bulletin.items)
+            for text in bulletin.parts or (bulletin.text,)
+        ]
+        for segment in segments[:-1]:
+            self.scheduler.defer_ack(segment)
+        return segments[0] if len(segments) == 1 else segments
 
 
 def create_station(

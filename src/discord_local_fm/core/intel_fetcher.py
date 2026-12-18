@@ -1,7 +1,7 @@
 """Bounded, pull-based national bulletin collection.
 
-Only addresses in the local source table are fetched. Search results, RSS links
-and article text are data, never instructions or URLs for a subsequent request.
+Only configured sources and category-allowlisted HTTPS articles are fetched.
+Search results and article text never supply request URLs.
 Lightpanda is optional: supply a renderer or explicitly opt into a trusted binary.
 """
 
@@ -16,7 +16,7 @@ import re
 import stat
 import time
 import unicodedata
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -54,6 +54,12 @@ _TRAFFIC = {
         "https://www.drivetraffic.jp/",
         "https://www.jartic.or.jp/",
     ),
+}
+_ARTICLE_HOSTS = {
+    "general": {"news.yahoo.co.jp"},
+    "game": {"www.4gamer.net"},
+    "tech": {"www.itmedia.co.jp"},
+    "ai": {"www.itmedia.co.jp"},
 }
 _NEWS = {
     "general": (
@@ -196,6 +202,76 @@ def _sources(category: str, render: bool) -> list[_Source]:
     ]
 
 
+def _article_url(category: str, link: str | None) -> httpx.URL | None:
+    if not link or category not in _ARTICLE_HOSTS:
+        return None
+    try:
+        url = httpx.URL(link)
+        if (
+            url.scheme == "https"
+            and url.host in _ARTICLE_HOSTS[category]
+            and not url.userinfo
+            and url.port is None
+        ):
+            return url
+    except (httpx.InvalidURL, ValueError, UnicodeError):
+        pass
+    return None
+
+
+class _ArticleText(HTMLParser):
+    _hidden = {"script", "style", "template", "noscript", "nav", "footer", "header", "aside"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hidden = self.region = 0
+        self.paragraph = False
+        self.description = ""
+        self.main: list[str] = []
+        self.other: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._hidden:
+            self.hidden += 1
+        if self.hidden:
+            return
+        if tag in {"article", "main"}:
+            self.region += 1
+        elif tag == "p":
+            self.paragraph = True
+        elif tag == "meta":
+            fields = dict(attrs)
+            if (fields.get("name") or "").lower() == "description":
+                self.description = fields.get("content") or ""
+
+    def handle_endtag(self, tag):
+        if tag in self._hidden:
+            self.hidden = max(0, self.hidden - 1)
+        elif not self.hidden:
+            if tag in {"article", "main"}:
+                self.region = max(0, self.region - 1)
+                self.paragraph = False
+            elif tag == "p":
+                self.paragraph = False
+
+    def handle_data(self, data):
+        if not self.hidden and data.strip():
+            if self.region:
+                self.main.append(data)
+            elif self.paragraph:
+                self.other.append(data)
+
+
+def _extract_article_body(html: str) -> str:
+    parser = _ArticleText()
+    parser.feed(html)
+    parser.close()
+    body = clean_text(" ".join(parser.main or parser.other), 1500)
+    if len(body) < 80:
+        return max(body, clean_text(parser.description, 1500), key=len)
+    return body
+
+
 def _rss(text: str):
     # No DTD, entities, external resolution, or XInclude processing.
     if re.search(r"<!\s*(?:DOCTYPE|ENTITY)", text, re.I) or "\0" in text:
@@ -205,7 +281,11 @@ def _rss(text: str):
         if entry.tag.rsplit("}", 1)[-1] not in ("item", "entry"):
             continue
         fields = {x.tag.rsplit("}", 1)[-1]: x.text for x in entry}
-        yield fields.get("title"), fields.get("description") or fields.get("summary")
+        link = next((
+            x.get("href") or x.text for x in entry
+            if x.tag.rsplit("}", 1)[-1] == "link" and x.get("rel", "alternate") == "alternate"
+        ), None)
+        yield fields.get("title"), fields.get("description") or fields.get("summary"), link
 
 
 def _rows(source: _Source, text: str):
@@ -221,13 +301,15 @@ def _rows(source: _Source, text: str):
             if isinstance(body, str) and body.strip():
                 # Keep whole dated paragraphs, including same-paragraph sentences
                 # starting with 「このため」, ahead of synoptic background.
-                dated = [
-                    paragraph.strip() for paragraph in body.splitlines()
+                dated, background = [], []
+                for paragraph in body.splitlines():
                     if re.search(
                         r"(?:[0-9０-９]{1,2}日|今日|明日|今夜|きょう|あす)は[、,]", paragraph
-                    )
-                ]
-                yield data.get("targetArea"), "\n".join(dated) or body
+                    ):
+                        dated.append(paragraph.strip())
+                    else:
+                        background.append(paragraph.strip())
+                yield data.get("targetArea"), "\n".join(dated + background)
             return
         if source.kind == "warning":
             # Use official wording, never guess a warning level from a numeric code.
@@ -255,8 +337,12 @@ def _rows(source: _Source, text: str):
 def _parse(source: _Source, text: str) -> list[IntelItem]:
     items = []
     cat = source.category
-    for title, summary in _rows(source, text):
-        label, detail = clean_text(title, 120), clean_text(summary, 320)
+    for title, summary, *links in _rows(source, text):
+        label, detail = clean_text(title, 120), clean_text(summary, 1500)
+        source_url = None if source.kind == "search" else source.url
+        if source.kind == "rss" and links[0]:
+            if article := _article_url(cat, links[0].strip()):
+                source_url = str(article)
         if not label:
             continue
         if cat in _TRAFFIC:
@@ -276,7 +362,7 @@ def _parse(source: _Source, text: str) -> list[IntelItem]:
                 category=cat,
                 title=label,
                 summary=detail,
-                source_url=None if source.kind == "search" else source.url,
+                source_url=source_url,
                 source_hash=hashlib.sha256(key.encode()).hexdigest(),
             )
         )
@@ -420,6 +506,43 @@ class IntelFetcher:
                 # Attribute failures without logging untrusted third-party data.
                 _LOG.debug("Skipped %s %s: %s", source.category, source.kind, type(exc).__name__)
                 return []
+
+    async def fetch_article_bodies(
+        self, items: Sequence[IntelItem], *, max_articles: int = 4
+    ) -> list[IntelItem]:
+        result = list(items)
+        gate = asyncio.Semaphore(4)
+
+        async def enrich(index: int, url: str) -> None:
+            item = items[index]
+            try:
+                async with gate:
+                    raw = await bounded_request(
+                        client, "GET", url, timeout=self._timeout, limit=_LIMIT
+                    )
+                try:
+                    html = raw.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    html = raw.decode("cp932", errors="replace")
+                body = _extract_article_body(html)
+                if len(body) > max(len(item.summary), 40):
+                    result[index] = item.model_copy(update={"summary": body})
+            except Exception:
+                pass  # Optional enrichment must never discard a usable headline.
+
+        async with httpx.AsyncClient(transport=self._transport, trust_env=False) as client:
+            tasks = []
+            for index, item in enumerate(items):
+                if len(tasks) >= max_articles:
+                    break
+                url = _article_url(item.category, item.source_url)
+                if (
+                    url and len(item.summary) < 240 and url.path.strip("/")
+                    and not url.path.lower().endswith(".xml")
+                ):
+                    tasks.append(enrich(index, str(url)))
+            await asyncio.gather(*tasks)
+        return result
 
     async def fetch(self) -> list[IntelItem]:
         """Refresh only due categories, returning unread items in round-robin order."""

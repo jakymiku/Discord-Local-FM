@@ -224,3 +224,14 @@ async def test_lane_warm_start_never_waits_for_render_but_cold_start_can(radio, 
     gate.set()
     assert (await scheduler.next_segment()).title == "generated"
     batch.assert_awaited_once()
+
+
+async def test_news_sequence_is_atomic_and_consecutive(radio, tmp_path):
+    parts = [clip(tmp_path, str(i), "news") for i in range(3)]
+    song = clip(tmp_path, "song")
+    producer = AsyncMock(side_effect=[[*parts, song], parts])
+    scheduler = Scheduler(radio, data_dir=tmp_path, news_producer=producer)
+    scheduler.request_news()
+    assert await titles(scheduler, 1) == ["song"]
+    scheduler.request_news()
+    assert await titles(scheduler, 4) == ["0", "1", "2", "song"]
