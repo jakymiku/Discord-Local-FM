@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import stat
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable
@@ -47,7 +48,6 @@ _TRAFFIC = {
         "https://traininfo.jr-central.co.jp/shinkansen/pc/ja/index.html",
         "https://trafficinfo.westjr.co.jp/sanyo.html",
         "https://www.jrkyushu.co.jp/trains/info/",
-        *(f"https://transit.yahoo.co.jp/diainfo/area/{i}" for i in range(2, 10)),
     ),
     "highway": (
         "全国 高速道路 渋滞 通行止め 交通情報",
@@ -180,8 +180,10 @@ def _sources(category: str, render: bool) -> list[_Source]:
             ),
         ]
     if category in _TRAFFIC:
-        query, *pages = _TRAFFIC[category]
+        _, *pages = _TRAFFIC[category]
+        # Traffic claims must come from an operator's page, not search snippets.
         primary = [_Source(category, "render", url) for url in pages] if render else []
+        return [*primary, *(_Source(category, "scrape", url) for url in pages)]
     else:
         query, feed, page = _NEWS[category]
         primary = [_Source(category, "rss", feed)]
@@ -215,8 +217,17 @@ def _rows(source: _Source, text: str):
     else:
         data = json.loads(text)
         if source.kind == "forecast":
-            if data.get("text"):
-                yield data.get("targetArea"), data["text"]
+            body = data.get("text")
+            if isinstance(body, str) and body.strip():
+                # Keep whole dated paragraphs, including same-paragraph sentences
+                # starting with 「このため」, ahead of synoptic background.
+                dated = [
+                    paragraph.strip() for paragraph in body.splitlines()
+                    if re.search(
+                        r"(?:[0-9０-９]{1,2}日|今日|明日|今夜|きょう|あす)は[、,]", paragraph
+                    )
+                ]
+                yield data.get("targetArea"), "\n".join(dated) or body
             return
         if source.kind == "warning":
             # Use official wording, never guess a warning level from a numeric code.
@@ -284,6 +295,7 @@ async def _lightpanda(binary: Path, url: str) -> str:
         url,
         "--dump",
         "html",
+        "--fail-on-http-error",
         "--dump-max-bytes",
         str(_LIMIT),
         stdin=asyncio.subprocess.DEVNULL,
@@ -332,12 +344,17 @@ class IntelFetcher:
         self._transport = transport
         self._render = render
         if enable_lightpanda:
-            bin_path = Path(config.lightpanda_bin)
-            if not bin_path.is_absolute() or bin_path.name.lower() not in {
-                "lightpanda",
-                "lightpanda.exe",
-            }:
-                raise ValueError("Configure an absolute, trusted Lightpanda executable")
+            from discord_local_fm.engines import _absolute_local, checked_stat
+
+            try:
+                bin_path = _absolute_local(config.lightpanda_bin)
+                info = checked_stat(bin_path)
+                if bin_path.name.lower() not in {"lightpanda", "lightpanda.exe"} or (
+                    not stat.S_ISREG(info.st_mode) or not info.st_size
+                ):
+                    raise ValueError
+            except (OSError, ValueError) as exc:
+                raise ValueError("Configure an absolute, trusted Lightpanda executable") from exc
             self._render = lambda url: _lightpanda(bin_path, url)
         self._clock = clock
         self._timeout = timeout

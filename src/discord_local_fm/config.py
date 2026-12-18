@@ -81,6 +81,7 @@ class IntelConfig(BaseModel):
     enabled: bool = False
     rustxng_url: str = "http://127.0.0.1:29483"
     lightpanda_bin: str = "lightpanda"
+    lightpanda_enabled: bool = False
     weather_scope: str = "national"
     rail_scope: str = "national_shinkansen_and_major"
     highway_scope: str = "national_congestion_and_closure"

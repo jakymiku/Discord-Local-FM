@@ -70,6 +70,7 @@ always_use_full_tts = true
 [intel]
 enabled = false # 公開ソースの取得を明示的に有効にする場合のみ true
 rustxng_url = "http://127.0.0.1:29483"
+lightpanda_enabled = false # 必要な場合だけ、信頼済み実行ファイルの絶対パスを指定
 lightpanda_bin = "lightpanda"
 weather_scope = "national"
 rail_scope = "national_shinkansen_and_major"

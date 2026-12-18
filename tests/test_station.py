@@ -200,7 +200,8 @@ async def test_news_opt_in_category_speech_deadline_and_playback_ack(rig, tmp_pa
     news = await rig.queue.next_segment()
     assert news.kind == "news" and news.bgm_path == bed
     assert news.tts_engine == "turbo" and rig.speech[-1].style_caption == "reporting"
-    assert rig.speech[-1].text == "技術情報。速報"
+    assert "技術情報" in rig.speech[-1].text
+    assert "[pause]" not in rig.speech[-1].text
     rig.queue.started(news)
     intel.mark_read.assert_not_called()
     rig.queue.played(news)
@@ -314,3 +315,61 @@ async def test_yue2_prebake_opt_in_independent_of_live(rig, monkeypatch, prebake
     monkeypatch.setattr(rig.runtime.music, "generate", generate)
     await rig.station._prebake_music(TrackRequest(request_id="test", mood="jazz"), "jazz")
     assert generate.await_args.kwargs.get("use_yue2", False) is expected
+
+
+async def test_fm_bulletin_uses_llm_runway_and_only_acks_on_air_items(rig, monkeypatch):
+    items = [
+        IntelItem(category="game", title="新作ゲーム発表", summary="", source_hash="a"),
+        IntelItem(
+            category="weather", title="東京都", summary="今夜は雨。",
+            source_url="https://www.jma.go.jp/bosai/forecast/data/overview_forecast/130000.json",
+            source_hash="b",
+        ),
+        IntelItem(category="rail", title="東北新幹線は運転見合わせ", summary="",
+                  source_url="https://traininfo.jreast.co.jp/train_info/shinkansen.aspx",
+                  source_hash="c"),
+    ]
+    rig.radio.config.intel.enabled = True
+    rig.runtime.intel.fetch.return_value = items
+    monkeypatch.setattr(rig.queue, "remaining", lambda: 100.0)
+    from discord_local_fm.core.bulletin import render_bulletin
+
+    plan = AsyncMock(side_effect=lambda dj, candidates: render_bulletin(candidates))
+    monkeypatch.setattr(rig.runtime.llm, "plan_bulletin", plan)
+    news = await rig.station._news()
+    assert news is not None
+    plan.assert_awaited_once()
+    assert "新作ゲーム" in rig.speech[-1].text and "今夜" in rig.speech[-1].text
+    assert len(rig.speech[-1].text) <= 150
+    rig.queue.started(news)
+    assert {"a", "b"} <= rig.queue.on_air_hashes
+    rig.runtime.intel.mark_read.assert_not_called()
+    rig.queue.played(news)
+    first = rig.runtime.intel.mark_read.call_count
+    rig.queue.played(news)
+    assert rig.runtime.intel.mark_read.call_count == first
+    assert first >= 2
+
+
+async def test_no_news_sources_means_no_bulletin(rig):
+    rig.radio.config.intel.enabled = True
+    assert await rig.station._news() is None
+    assert not rig.speech
+
+
+async def test_stale_traffic_does_not_replace_ready_intro(rig, tmp_path):
+    from datetime import datetime, timedelta
+
+    from discord_local_fm.core.models import ShowSegment
+
+    stale = IntelItem(
+        category="rail", title="新幹線が運休", summary="", source_hash="old",
+        fetched_at=datetime.now() - timedelta(minutes=16),
+    )
+    old = ShowSegment(kind="news", audio_path=wav(tmp_path / "voices" / "old.wav"))
+    intro = ShowSegment(kind="announcement", audio_path=wav(tmp_path / "voices" / "intro.wav"))
+    rig.queue.remember(old.audio_path, 1, (stale,))
+    rig.queue._priority.append(old)
+    rig.queue._batch.append(intro)
+    assert (await rig.queue.next_segment()).audio_path == intro.audio_path
+    rig.runtime.intel.mark_read.assert_not_called()

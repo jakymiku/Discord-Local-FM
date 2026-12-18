@@ -40,6 +40,10 @@ def build_local_runtime(
         controller=controller,
         music=MusicWorker(config.gpu, controller.gpu, data_dir=data_dir),
         tts=TtsEngine(config, controller.gpu, refs_dir=data_dir / "refs"),
-        intel=IntelFetcher(config.intel, cache_dir=data_dir / "cache"),
+        intel=IntelFetcher(
+            config.intel,
+            cache_dir=data_dir / "cache",
+            enable_lightpanda=config.intel.enabled and config.intel.lightpanda_enabled,
+        ),
         llm=LLMClient(config.llm),
     )

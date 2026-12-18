@@ -15,6 +15,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from discord_local_fm.config import LlmConfig, check_model_reference
+from discord_local_fm.core.bulletin import Bulletin, BulletinCandidate, render_bulletin
 from discord_local_fm.core.intel_fetcher import bounded_request, clean_text, local_endpoint
 from discord_local_fm.core.models import (
     BatchSettings,
@@ -116,6 +117,10 @@ class LyricsPlan(_Lyrics):
     fallback: bool = False
 
 
+class _BulletinSelection(_Strict):
+    selected: list[int] = Field(min_length=1, max_length=3)
+
+
 class _Caption(_Strict):
     caption: Caption
 
@@ -206,6 +211,25 @@ class LLMClient:
                 except (httpx.HTTPError, TimeoutError):
                     break
         return None
+
+    async def plan_bulletin(
+        self, dj: DJPersona, candidates: Sequence[BulletinCandidate]
+    ) -> Bulletin | None:
+        if not candidates:
+            return None
+        options = [
+            {"id": i, "topic": candidate.group, "quote": candidate.text}
+            for i, candidate in enumerate(candidates)
+        ]
+        result = await self._ask(
+            _BulletinSelection,
+            " 今回は短いFM速報。天気・交通・ニュースから、"
+            "選択肢にある各分野につき最も重要で聞き取りやすい引用を1つ選ぶ。"
+            "気象の大きな変化や主要路線の乱れを優先する。"
+            "選択肢のidの数字だけを selected に入れる。本文や新たな事実は書かない。",
+            {"options": options, "delivery": clean_text(dj.news_style_caption, 100)},
+        )
+        return render_bulletin(candidates, selected=result.selected if result else None)
 
     async def generate_batch(
         self,

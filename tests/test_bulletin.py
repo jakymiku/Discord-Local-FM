@@ -1,0 +1,72 @@
+import json
+from datetime import datetime, timedelta
+
+import httpx
+import pytest
+
+from discord_local_fm.config import LlmConfig, load_dj_personas
+from discord_local_fm.core.bulletin import build_bulletin, render_bulletin
+from discord_local_fm.core.llm_client import LLMClient
+from discord_local_fm.core.models import IntelItem
+
+
+def _item(category, title, summary="", source_url=None, **kw):
+    return IntelItem(
+        category=category, title=title, summary=summary,
+        source_url=source_url, source_hash=f"hash-{title}", **kw,
+    )
+
+
+def test_bulletin_uses_whole_facts_and_skips_empty_traffic():
+    weather = _item(
+        "weather", "長野県",
+        "本州付近は西高東低の気圧配置です。明日は北部で雪が降るでしょう。",
+        "https://www.jma.go.jp/bosai/forecast/example.json",
+    )
+    news = _item("general", "駅前に新しい図書館が開館")
+    unknown = _item("rail", "山陽新幹線で運転見合わせ")
+    assert not build_bulletin([unknown])
+    result = render_bulletin(build_bulletin([weather, news, unknown]))
+    assert result is not None
+    assert result.items == (weather, news)
+    assert "長野県、明日は北部で雪が降るでしょう。" in result.text
+    assert "気圧配置" not in result.text and "交通情報" not in result.text
+    assert len(result.text) <= 150
+
+
+def test_excludes_stale_or_cancelled_road_alert():
+    url = "https://www.drivetraffic.jp/"
+    old = _item(
+        "highway", "東名高速で通行止め", source_url=url,
+        fetched_at=datetime.now() - timedelta(minutes=16),
+    )
+    ended = _item("highway", "東名高速の通行止め解除", source_url=url)
+    valid = _item("highway", "東名高速上りで通行止め", source_url=url)
+    candidates = build_bulletin([old, ended, valid], category="highway")
+    assert tuple(c.item for c in candidates) == (valid,)
+    assert render_bulletin(candidates).text.endswith("では、次の曲です。")
+
+
+@pytest.mark.parametrize("selection", [{"selected": [1]}, {"selected": [9]}, {"selected": []}])
+async def test_llm_only_selects_from_source_quotes(selection):
+    from pathlib import Path
+
+    djs = load_dj_personas(Path("config/djs.example.toml"))
+    first = _item("general", "商店街で朝市が開かれます")
+    second = _item("game", "新しいゲームが発表されました")
+    candidates = build_bulletin([first, second])
+
+    def handler(request):
+        payload = json.loads(request.content)
+        options = json.loads(payload["messages"][1]["content"])["options"]
+        assert [option["quote"] for option in options] == [c.text for c in candidates]
+        assert "本文や新たな事実は書かない" in payload["messages"][0]["content"]
+        return httpx.Response(200, json={"choices": [
+            {"message": {"content": json.dumps(selection)}},
+        ]})
+
+    result = await LLMClient(
+        LlmConfig(), transport=httpx.MockTransport(handler),
+    ).plan_bulletin(next(iter(djs.values())), candidates)
+    assert result is not None
+    assert result.items == ((second,) if selection["selected"] == [1] else (first,))

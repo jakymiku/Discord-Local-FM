@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 import time
+from datetime import datetime
 from pathlib import Path
 
 from discord_local_fm.config import AppConfig
+from discord_local_fm.core.bulletin import build_bulletin, render_bulletin
 from discord_local_fm.core.controller import RadioController
 from discord_local_fm.core.gpu_arbiter import GameModeError
 from discord_local_fm.core.intel_fetcher import clean_text
@@ -43,28 +46,41 @@ class LiveScheduler(Scheduler):
         self._intel = station.runtime.intel
         self._deadline: float | None = None
         self._durations: dict[Path, float] = {}
-        self._bulletins: dict[Path, IntelItem] = {}
+        self._bulletins: dict[Path, tuple[IntelItem, ...]] = {}
         self.current_bed: Path | None = None
         self.news_category: str | None = None
-        self.on_air_hash: str | None = None
+        self.on_air_hashes: frozenset[str] = frozenset()
 
     def request_news(self, category: str | None = None) -> None:
         self.news_category = category
         super().request_news()
 
-    def remember(self, path: Path, seconds: float, bulletin: IntelItem | None = None) -> None:
+    def remember(
+        self, path: Path, seconds: float, bulletin: tuple[IntelItem, ...] = ()
+    ) -> None:
         # Bounded even when an output is skipped or superseded by a bulletin.
         self._durations[path] = seconds
-        if bulletin is not None:
+        if bulletin:
             self._bulletins[path] = bulletin
         while len(self._durations) > 64:
             oldest = next(iter(self._durations))
             del self._durations[oldest]
             self._bulletins.pop(oldest, None)
 
+    def _checked(self, segment: ShowSegment) -> ShowSegment:
+        if segment.kind == "news":
+            for item in self._bulletins.get(segment.audio_path, ()):
+                if item.category in {"rail", "highway"}:
+                    age = datetime.now(tz=item.fetched_at.tzinfo) - item.fetched_at
+                    if not 0 <= age.total_seconds() <= 900:
+                        self._bulletins.pop(segment.audio_path, None)
+                        raise ValueError("Traffic bulletin expired before playback")
+        return super()._checked(segment)
+
     def started(self, segment: ShowSegment) -> None:
-        item = self._bulletins.get(segment.audio_path)
-        self.on_air_hash = item.source_hash if item is not None else None
+        self.on_air_hashes = frozenset(
+            item.source_hash for item in self._bulletins.get(segment.audio_path, ())
+        )
         if segment.kind == "track":
             self.current_bed = segment.audio_path
         else:
@@ -80,10 +96,9 @@ class LiveScheduler(Scheduler):
 
     def played(self, segment: ShowSegment) -> None:
         self._deadline = None
-        self.on_air_hash = None
+        self.on_air_hashes = frozenset()
         if segment.kind == "news":
-            item = self._bulletins.pop(segment.audio_path, None)
-            if item is not None:
+            for item in self._bulletins.pop(segment.audio_path, ()):
                 self._intel.mark_read(item)
 
 
@@ -180,7 +195,7 @@ class Station:
         style: str,
         bed: Path | None,
         *,
-        bulletin: IntelItem | None = None,
+        bulletin: tuple[IntelItem, ...] = (),
     ) -> ShowSegment:
         self._live()
         for folder in (self.data_dir / "voices", self.data_dir / "refs"):
@@ -193,8 +208,10 @@ class Station:
         path = resolve_audio_path(speech.audio_path, data_dir=self.data_dir)
         self.scheduler.remember(path, speech.duration_sec, bulletin)
         return ShowSegment(
-            kind="news" if bulletin is not None else "announcement",
-            title=clean_text(bulletin.title, 100) if bulletin is not None else dj.name,
+            kind="news" if bulletin else "announcement",
+            title="ニュース・天気・交通" if len(bulletin) > 1 else (
+                clean_text(bulletin[0].title, 100) if bulletin else dj.name
+            ),
             audio_path=path,
             bgm_path=bed,
             tts_engine=speech.mode,
@@ -267,26 +284,41 @@ class Station:
             return None
         items = await self.runtime.intel.fetch()
         self._live()
+        candidates = build_bulletin(
+            [item for item in items if item.source_hash not in self.scheduler.on_air_hashes],
+            category=category,
+        )
+        bulletin = render_bulletin(candidates)
+        if bulletin is None:
+            return None
         dj = self._dj()
-        for item in items:
-            if category is not None and item.category != category:
-                continue
-            if item.source_hash == self.scheduler.on_air_hash:
-                continue
-            # Read the supplied headline, not a model's reconstruction of a current event.
-            title = clean_text(item.title, 120)
-            if title:
-                summary = clean_text(item.summary, 160)
-                bed = self.scheduler.current_bed
-                if bed is not None:
-                    try:
-                        bed = resolve_audio_path(bed, data_dir=self.data_dir)
-                    except ValueError:
-                        bed = None
-                return await self._speak(
-                    dj, f"{title}。{summary}", dj.news_style_caption, bed, bulletin=item
-                )
-        return None
+        # Leave room to render speech; if nothing is on air, use the fast grounded
+        # template rather than add a cold LLM start before playback can resume.
+        remaining = self.scheduler.remaining()
+        margin = self.controller.config.gpu.tts_safety_margin_sec
+        budget = min(30.0, remaining - margin) if remaining is not None else 0.0
+        if budget >= 5:
+            try:
+                async with asyncio.timeout(budget):
+                    planned = await self._session.run(
+                        lambda client: client.plan_bulletin(dj, candidates)
+                    )
+                if planned is not None:
+                    bulletin = planned
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                # Service missing, late or temporarily unavailable: retain the
+                # original grounded wording. Cancellation is not swallowed.
+                self._live()
+        self._live()
+        bed = self.scheduler.current_bed
+        if bed is not None:
+            try:
+                bed = resolve_audio_path(bed, data_dir=self.data_dir)
+            except ValueError:
+                bed = None
+        return await self._speak(
+            dj, bulletin.text, dj.news_style_caption, bed, bulletin=bulletin.items
+        )
 
 
 def create_station(

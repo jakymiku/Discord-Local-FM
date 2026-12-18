@@ -182,8 +182,6 @@ class Scheduler:
         while self._priority or self._batch:
             if self._priority:
                 item = self._priority.popleft()
-                if item.kind == "news" and self._batch and self._batch[0].kind == "announcement":
-                    self._batch.popleft()  # Substitute rather than speaking twice in a row.
             else:
                 item = self._batch.popleft()
                 if (
@@ -192,9 +190,12 @@ class Scheduler:
                 ):
                     continue
             try:
-                return self._checked(item)
+                checked = self._checked(item)
             except ValueError:
                 continue
+            if checked.kind == "news" and self._batch and self._batch[0].kind == "announcement":
+                self._batch.popleft()  # Substitute only if the bulletin can actually play.
+            return checked
         return None
 
     def _available(self) -> ShowSegment | None:

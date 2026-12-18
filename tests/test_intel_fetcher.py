@@ -84,7 +84,7 @@ async def test_cadence_and_single_refresh_for_concurrent_readers(tmp_path):
     first, second = await asyncio.gather(fetcher.fetch(), fetcher.fetch())
     assert first == second
     assert {item.category for item in first} == {"weather", "general", "game", "tech", "ai"}
-    for instant, counts in [(0, (1, 2, 4)), (900, (1, 4, 4)), (1200, (1, 4, 8)), (1800, (2, 6, 8))]:
+    for instant, counts in [(0, (1, 0, 4)), (900, (1, 0, 4)), (1200, (1, 0, 8)), (1800, (2, 0, 8))]:
         now = instant
         await fetcher.fetch()
         assert (calls["weather"], calls["traffic"], calls["news"]) == counts
@@ -123,3 +123,37 @@ def test_reject_untrusted_configuration(tmp_path):
             IntelFetcher(IntelConfig(rustxng_url=url), cache_dir=tmp_path)
     with pytest.raises(ValueError):
         IntelFetcher(IntelConfig(lightpanda_bin="untrusted.cmd"), enable_lightpanda=True)
+
+
+async def test_traffic_refresh_failure_does_not_reemit_previous_disruption(tmp_path):
+    now = 0
+
+    def reply(request):
+        if request.url.path == "/scrape" and "jartic" in request.url.params.get("url", ""):
+            if not now:
+                return httpx.Response(200, json={"markdown": "東名高速 通行止め"})
+        return httpx.Response(503)
+
+    fetcher = IntelFetcher(
+        IntelConfig(news_categories=[]), transport=httpx.MockTransport(reply),
+        cache_dir=tmp_path, clock=lambda: now,
+    )
+    assert [item.title for item in await fetcher.fetch()] == ["東名高速 通行止め"]
+    now = 900
+    assert await fetcher.fetch() == []
+
+
+def test_runtime_enables_lightpanda_only_with_both_switches(tmp_path):
+    from discord_local_fm.config import AppConfig
+    from discord_local_fm.core.runtime import build_local_runtime
+
+    cfg = AppConfig()
+    cfg.intel.lightpanda_enabled = True
+    assert build_local_runtime(cfg, {}, data_dir=tmp_path).intel._render is None
+    cfg.intel.enabled = True
+    with pytest.raises(ValueError, match="Lightpanda"):
+        build_local_runtime(cfg, {}, data_dir=tmp_path)
+    binary = tmp_path / "lightpanda.exe"
+    binary.write_bytes(b"fixture-only")
+    cfg.intel.lightpanda_bin = str(binary)
+    assert callable(build_local_runtime(cfg, {}, data_dir=tmp_path).intel._render)
