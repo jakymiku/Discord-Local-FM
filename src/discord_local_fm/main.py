@@ -61,6 +61,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--compare-music", action="store_true", help="Render a short ACE/YuE2 comparison locally"
     )
     parser.add_argument("--launcher", action="store_true", help="Open the Discord FM launcher")
+    parser.add_argument(
+        "--standalone",
+        action="store_true",
+        help="Play radio directly to local PC speakers without Discord",
+    )
     parser.add_argument("--discord", action="store_true", help="Enable the configured Discord bot")
     parser.add_argument(
         "--mcp", action="store_true", help="Enable the configured local MCP service"
@@ -112,14 +117,16 @@ async def _run_station(
     enable_discord: bool,
     enable_mcp: bool,
     with_tui: bool,
+    enable_standalone: bool = False,
 ) -> None:
     from discord_local_fm.core.station import create_station
 
     if enable_mcp and not cfg.mcp.enabled:
         raise CliError("MCP is disabled in config")
     stdio = enable_mcp and cfg.mcp.transport == "stdio"
-    if stdio and enable_discord:
-        raise CliError("MCP stdio is exclusive; select loopback HTTP to share with Discord")
+    playback = enable_discord or enable_standalone
+    if stdio and playback:
+        raise CliError("MCP stdio is exclusive; select loopback HTTP to share with playback")
     discord_token = _private_setting("DISCORD_TOKEN", cfg_path) if enable_discord else ""
     if enable_discord and (
         cfg.discord.guild_id <= 0
@@ -133,7 +140,7 @@ async def _run_station(
             raise CliError("Loopback MCP HTTP requires a bearer token")
 
     ffmpeg = "ffmpeg"
-    if enable_discord or enable_mcp:
+    if playback or enable_mcp:
         from discord_local_fm.engines import resolve_engines
 
         engines = resolve_engines(cfg)
@@ -145,7 +152,7 @@ async def _run_station(
             if state == "ok" and not (name == "llm" and external_cpu)
         )
         try:
-            if enable_discord:
+            if playback:
                 ffmpeg = engines.require("ffmpeg")
             engines.activate(cfg, required=installed)
         except ValueError as exc:
@@ -154,7 +161,7 @@ async def _run_station(
     station = create_station(cfg, djs, data_dir=data_dir)
     tasks: list[Coroutine] = []
     spectrum = None
-    if enable_discord and with_tui:
+    if playback and with_tui:
         from discord_local_fm.core.spectrum import Spectrum
 
         spectrum = Spectrum()
@@ -173,6 +180,13 @@ async def _run_station(
                 await bot.start(discord_token)
 
         tasks.append(discord_service())
+    if enable_standalone:
+        from discord_local_fm.core.local_player import LocalRadioPlayer
+
+        player = LocalRadioPlayer(
+            station.controller, station.scheduler, ffmpeg=ffmpeg, spectrum=spectrum
+        )
+        tasks.append(player.run())
     if enable_mcp:
         from discord_local_fm.mcp.server import run_mcp
 
@@ -184,6 +198,8 @@ async def _run_station(
             RadioApp(
                 station.controller,
                 live=True,
+                standalone=enable_standalone,
+                data_dir=data_dir,
                 config_path=cfg_path,
                 prebake=station.prebake,
                 list_shows=station.list_shows,
@@ -207,10 +223,12 @@ def main(argv: list[str] | None = None) -> int:
             args.update,
         )
     )
+    if args.discord and args.standalone:
+        parser.error("--standalone and --discord are mutually exclusive")
     if args.launcher and (check_count or args.headless):
         parser.error("Launcher requires interactive mode without checks")
-    if check_count > 1 or (check_count and (args.discord or args.mcp)):
-        parser.error("Choose one check or smoke mode, without Discord/MCP")
+    if check_count > 1 or (check_count and (args.discord or args.standalone or args.mcp)):
+        parser.error("Choose one check or smoke mode, without Discord/standalone/MCP")
     if args.apply and not args.update:
         parser.error("--apply requires --update")
     if args.setup and args.headless:
@@ -268,9 +286,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.launcher:
         from discord_local_fm.tui.app import LauncherApp
 
-        if not LauncherApp(RadioController(cfg, djs), config_path=cfg_path).run():
+        choice = LauncherApp(RadioController(cfg, djs), config_path=cfg_path).run()
+        if choice is None:
             return 0
-        args.discord = True
+        args.discord = choice == "discord"
+        args.standalone = choice == "standalone"
 
     if args.check_models:
         invalid = False
@@ -293,7 +313,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{section}.{field}: 参照先あり")
         return 2 if invalid else 0
 
-    if args.check_engines or args.smoke or args.compare_music or args.discord or args.mcp:
+    if any(
+        (
+            args.check_engines,
+            args.smoke,
+            args.compare_music,
+            args.discord,
+            args.standalone,
+            args.mcp,
+        )
+    ):
         try:
             if args.check_engines:
                 from discord_local_fm.engines import resolve_engines
@@ -323,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
                         cfg_path=cfg_path,
                         data_dir=data_dir,
                         enable_discord=args.discord,
+                        enable_standalone=args.standalone,
                         enable_mcp=args.mcp,
                         with_tui=args.launcher or (cfg.ui.default_tui and not args.headless),
                     )

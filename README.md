@@ -95,6 +95,8 @@ Irodoriのトークナイザーやコーデック等は別途、
 
 - `uv run dlfm --check-engines`: 実行せずパスを確認。
 - `uv run dlfm --smoke`: 実モデルで短い曲とDJトークを作って混ぜる。Discordには接続しない。
+- `dlfm --standalone`（または `uv run dlfm --standalone`）で PC スピーカーから直接再生。ランチャー（`--launcher`）の「スタンドアロン再生」からも起動できます。Discord トークン・サーバー ID は不要です。ffmpeg が必要です。
+  - `m` で曲調変更、`f` でお気に入り保存、`w` で地名を指定して天気を予約、`n` でスキップ、`+/-` で音量調整、`q` で終了。
 - `uv run dlfm --discord`: 設定した単一サーバーのDiscord Botと操作画面を起動。
   `p` で60／120／180分の番組を作り、`l` で保存済み番組を選ぶとゲームモードに切り替わる。
   VCへの接続は許可された管理者が `/radio join` で行う。

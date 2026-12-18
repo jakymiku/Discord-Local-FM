@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from discord_local_fm.main import main
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,8 +107,6 @@ def test_model_check_keeps_absolute_paths_and_resolves_relative_to_config(
 
 
 def test_smoke_mode_cannot_enable_discord_or_mcp():
-    import pytest
-
     with pytest.raises(SystemExit) as caught:
         main(["--smoke", "--discord", "--mcp"])
     assert caught.value.code == 2
@@ -147,7 +147,8 @@ def test_shared_controller_mood_news_and_skip_callbacks():
     assert calls == ["rail", "skip"]
 
 
-def test_launcher_uses_local_save_target_and_starts_live(tmp_path, monkeypatch):
+@pytest.mark.parametrize("choice", ["discord", "standalone"])
+def test_launcher_uses_local_save_target_and_starts_live(tmp_path, monkeypatch, choice):
     from unittest.mock import AsyncMock
 
     from discord_local_fm.tui.app import LauncherApp
@@ -159,7 +160,7 @@ def test_launcher_uses_local_save_target_and_starts_live(tmp_path, monkeypatch):
     def launch(app):
         assert app.config_path == Path("config.toml")
         app.controller.select_guild(42, "FM")
-        return True
+        return choice
 
     station = AsyncMock()
     monkeypatch.setattr(LauncherApp, "run", launch)
@@ -167,7 +168,8 @@ def test_launcher_uses_local_save_target_and_starts_live(tmp_path, monkeypatch):
     assert main(["--launcher", "--djs", str(ROOT / "config/djs.example.toml")]) == 0
     station.assert_awaited_once()
     assert station.await_args.args[0].discord.guild_id == 42
-    assert station.await_args.kwargs["enable_discord"]
+    assert station.await_args.kwargs["enable_discord"] == (choice == "discord")
+    assert station.await_args.kwargs["enable_standalone"] == (choice == "standalone")
     assert station.await_args.kwargs["with_tui"]
     assert station.await_args.kwargs["cfg_path"] == Path("config.toml")
 
@@ -188,3 +190,34 @@ def test_setup_cli(tmp_path, monkeypatch, capsys):
     assert main(["--update"]) == 0
     assert "update_available" in capsys.readouterr().out
     assert not list(tmp_path.iterdir())
+
+
+def test_standalone_exclusive():
+    for option in ("--discord", "--check", "--smoke", "--setup", "--update"):
+        with pytest.raises(SystemExit) as exc:
+            main(["--standalone", option])
+        assert exc.value.code == 2
+
+
+def test_standalone_without_discord(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from discord_local_fm.core.local_player import LocalRadioPlayer
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DISCORD_TOKEN", raising=False)
+    Path("config.toml").write_text("[discord]\nguild_id = 0\n", encoding="utf8")
+    engines = Mock()
+    engines.report.return_value = {"ffmpeg": "ok"}
+    engines.require.return_value = "local-ffmpeg"
+    monkeypatch.setattr("discord_local_fm.engines.resolve_engines", lambda cfg: engines)
+    run = AsyncMock()
+    monkeypatch.setattr(LocalRadioPlayer, "run", run)
+    args = ["--standalone", "--headless", "--djs", str(ROOT / "config/djs.example.toml")]
+    assert main(args) == 0
+    run.assert_awaited_once()
+    engines.require.assert_called_once_with("ffmpeg")
+    engines.activate.assert_called_once()
+    Path("config.toml").write_text('[mcp]\nenabled = true\ntransport = "stdio"\n')
+    assert main([*args, "--mcp"]) == 2
+    run.assert_awaited_once()

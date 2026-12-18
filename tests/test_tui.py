@@ -174,12 +174,48 @@ async def test_launcher_navigation(controller, tmp_path):
 
     app = LauncherApp(controller, config_path=tmp_path / "config.toml")
     async with app.run_test() as pilot:
-        await pilot.press("down", "enter")
+        await pilot.press("down", "down", "enter")
         assert isinstance(app.screen, GuildDialog)
         await pilot.press("enter", "4", "2", "enter", "a", "enter", "escape")
         assert controller.config.discord.guild_id == 42
-        await pilot.press("up", "enter")
-    assert app.return_value is True
+        await pilot.press("home", "enter")
+    assert app.return_value == "discord"
+
+    app = LauncherApp(controller)
+    async with app.run_test() as pilot:
+        await pilot.press("down", "enter")
+    assert app.return_value == "standalone"
+
+    app = LauncherApp(controller)
+    async with app.run_test() as pilot:
+        await pilot.press("end", "enter")
+    assert app.return_value is None
+
+
+async def test_standalone_keys(controller, tmp_path):
+    areas = []
+    controller.set_intel_enabled(True)
+    controller.set_news_handler(lambda category, area: areas.append(area))
+    app = RadioApp(controller, live=True, standalone=True, data_dir=tmp_path)
+    async with app.run_test() as pilot:
+        assert "スタンドアロン｜PCスピーカー再生" in str(app.query_one("#banner", Static).render())
+        status = str(app.query_one("#status", Static).render())
+        assert "出力 PCスピーカー" in status and "サーバー" not in status
+        await pilot.press("m")
+        assert app.screen.query_one(Input).value == controller.state.current_mood
+        app.screen.query_one(Input).value = "夜のジャズ"
+        await pilot.press("enter", "f")
+        assert controller.state.current_mood == "夜のジャズ"
+        track = tmp_path / "tracks" / "test.wav"
+        track.parent.mkdir()
+        track.write_bytes(b"music")
+        controller.record_played_track(track, "Test")
+        await pilot.press("f", "w", "x", "enter")
+        assert next((tmp_path / "favorites").iterdir()).read_bytes() == b"music"
+        assert "地名" in str(app.screen.query_one("#hint", Static).render())
+        app.screen.query_one(Input).value = "静岡"
+        await pilot.press("enter")
+        assert areas == ["静岡"]
 
 
 async def test_setup_wizard(controller, tmp_path, monkeypatch):

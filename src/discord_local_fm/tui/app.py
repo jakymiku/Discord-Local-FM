@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from rich.text import Text
@@ -65,6 +66,38 @@ class TrackDialog(ModalScreen[str | None]):
             self.query_one("#hint", Static).update("曲調を入力してください    Esc キャンセル")
 
 
+class StationInput(ModalScreen[None]):
+    BINDINGS = [("escape", "dismiss", "戻る")]
+
+    def __init__(self, controller: RadioController, *, weather: bool = False) -> None:
+        super().__init__()
+        self.controller = controller
+        self.weather = weather
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("地名指定天気（例：静岡・那覇・札幌）" if self.weather else "曲調を変更")
+            yield Input(value="" if self.weather else self.controller.state.current_mood)
+            yield Static("Enter 決定    Esc キャンセル", id="hint", markup=False)
+
+    @on(Input.Submitted)
+    def submit(self, event: Input.Submitted) -> None:
+        value = event.value.strip()
+        try:
+            if self.weather:
+                if not value:
+                    raise ValueError("地名を入力してください（例：静岡）")
+                queued = self.controller.trigger_news(area=value)
+                message = f"{value}の天気を予約しました。" if queued else "ニュース取得は無効です。"
+            else:
+                message = f"曲調を「{self.controller.set_mood(value)}」に変更しました。"
+        except ValueError as exc:
+            self.query_one("#hint", Static).update(str(exc))
+            return
+        self.app.notify(message, markup=False)
+        self.dismiss()
+
+
 class ChoiceDialog(ModalScreen[str | None]):
     """Arrow-key picker shared by the duration and saved-show menus."""
 
@@ -100,6 +133,9 @@ class RadioApp(App[None]):
         ("left", "focus_queue", "リクエスト"),
         ("right", "focus_controls", "切り替え"),
         ("space", "choose", "決定"),
+        ("m", "mood", "曲調"),
+        ("f", "favorite", "保存"),
+        ("w", "weather_area", "地名天気"),
         ("a", "add", "曲を追加"),
         ("d", "dj", "次のDJ"),
         ("b", "batch", "次のバッチ"),
@@ -128,8 +164,8 @@ class RadioApp(App[None]):
         background: #245b61; color: white; text-style: bold;
     }
     #panels.compact { layout: vertical; }
-    TrackDialog { align: center middle; background: black 60%; }
-    TrackDialog Vertical {
+    TrackDialog, StationInput { align: center middle; background: black 60%; }
+    TrackDialog Vertical, StationInput Vertical {
         width: 58; max-width: 98%; height: auto; padding: 1;
         border: round #82e1c5; background: #15222f;
     }
@@ -148,6 +184,8 @@ class RadioApp(App[None]):
         controller: RadioController,
         *,
         live: bool = False,
+        standalone: bool = False,
+        data_dir: Path | None = None,
         config_path: Path | None = None,
         prebake: Callable[[int], Awaitable[ShowManifest]] | None = None,
         list_shows: Callable[[], list[ShowManifest]] | None = None,
@@ -155,6 +193,8 @@ class RadioApp(App[None]):
     ) -> None:
         super().__init__()
         self.live = live
+        self.standalone = standalone
+        self.data_dir = data_dir
         self._startup_guild_id = controller.config.discord.guild_id
         self._startup_label = _guild_label(controller)
         self.config_path = config_path
@@ -173,6 +213,8 @@ class RadioApp(App[None]):
 
     def compose(self) -> ComposeResult:
         state = "サービス操作モード" if self.live else "オフライン｜生成・再生なし"
+        if self.standalone:
+            state = "スタンドアロン｜PCスピーカー再生"
         yield Static(f"Discord Local FM     {state}", id="banner")
         yield Static(id="status", markup=False)
         yield Static(id="station", markup=False)
@@ -183,6 +225,7 @@ class RadioApp(App[None]):
             yield OptionList(id="controls")
         yield Static(
             "←→ 移動  ↑↓ 選択  Enter 決定  a 曲追加  d DJ  b バッチ  g ゲーム"
+            "  n スキップ  r ニュース  m 曲調  f 保存  w 地名天気"
             "  p 作り置き  l 保存番組  c 設定  +/- 音量  s ビジュアライザ  q 終了",
             id="keys",
         )
@@ -253,7 +296,7 @@ class RadioApp(App[None]):
             f"   バッチ {BATCH_NAMES[state.batch.profile]} {state.batch.tracks_per_batch}曲"
             f"・{state.batch.announcements_per_batch}本"
             f"\n音量 {state.volume_percent}%   情報 {_on_off(self.controller.config.intel.enabled)}"
-            f"   サーバー {target}"
+            + ("   出力 PCスピーカー" if self.standalone else f"   サーバー {target}")
         )
         self.query_one("#station", Static).update(
             f"DJ    {dj.name if dj else '未設定'}\n曲調  {state.current_mood}"
@@ -344,6 +387,22 @@ class RadioApp(App[None]):
     def action_skip(self) -> None:
         if not self.controller.skip_track():
             self.notify("スキップできる再生はありません。")
+
+    def action_mood(self) -> None:
+        self.push_screen(StationInput(self.controller))
+
+    def action_weather_area(self) -> None:
+        self.push_screen(StationInput(self.controller, weather=True))
+
+    def action_favorite(self) -> None:
+        try:
+            saved = self.controller.save_favorite(data_dir=self.data_dir or Path("data"))
+        except ValueError as exc:
+            self.notify(str(exc), markup=False)
+        except OSError:
+            self.notify("お気に入りを保存できませんでした。", severity="warning")
+        else:
+            self.notify(f"「{saved.title}」をお気に入り保存しました", markup=False)
 
     def action_news(self) -> None:
         if not self.controller.trigger_news():
@@ -686,7 +745,7 @@ class SettingsDialog(ConfigDialog):
         self.save()
 
 
-class LauncherApp(App[bool]):
+class LauncherApp(App[Literal["discord", "standalone"] | None]):
     TITLE = "Discord Local FM"
     CSS = (
         RadioApp.CSS
@@ -706,6 +765,7 @@ class LauncherApp(App[bool]):
             yield Static("Discord Local FM    ／    開局メニュー", id="banner")
             yield OptionList(
                 Option(Text(""), id="start"),
+                Option("▶ スタンドアロン再生（PCスピーカー・Discord不要）", id="standalone"),
                 Option("⇄ 接続サーバーを切り替え・登録", id="guild"),
                 Option("★ ホスト管理者 ID を登録・管理", id="admin"),
                 Option("⚙ 放送設定を変更（音量・ニュース・YuE2・自動退出）", id="settings"),
@@ -736,8 +796,8 @@ class LauncherApp(App[bool]):
                 ),
                 self.refresh_target,
             )
-        elif key in ("start", "quit"):
-            self.exit(key == "start")
+        elif key in ("start", "standalone", "quit"):
+            self.exit({"start": "discord", "standalone": "standalone"}.get(key))
         else:
             dialog = {"guild": GuildDialog, "admin": AdminDialog, "settings": SettingsDialog}[key]
             self.push_screen(dialog(self.controller, self.config_path), self.refresh_target)
