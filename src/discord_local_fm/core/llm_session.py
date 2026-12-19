@@ -159,7 +159,12 @@ def _native_command(
         "port": url.port,
         "host": url.host,
         "parallel": 1,
+        "reasoning_loop_recovery": (
+            False if config.reasoning_loop_recovery == "off" else config.reasoning_loop_recovery
+        ),
     }
+    if config.reasoning_budget_tokens > 0:
+        data["reasoning_budget_tokens"] = config.reasoning_budget_tokens
     runtime.write_text(json.dumps(data), encoding="utf-8")
     return [
         str(native.python),

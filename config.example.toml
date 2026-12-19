@@ -62,6 +62,13 @@ backend = "polystrata"          # "polystrata" | "llama_server"
 base_url = "http://127.0.0.1:8080/v1"
 model = "Qwen4-35B-A3B-Enpitsu-JA-v2.1"
 ram_experts_mib = 6144
+temperature = 0.6
+min_p = 0.05
+presence_penalty = 0.0
+reasoning_budget_tokens = 1024
+reasoning_loop_recovery = "wrap"
+# 任意: executionakata/Qwen4-35B-A3B-ja-kit (Apache-2.0) の ban/ja-zh-only/logit_bias_pairs.json
+# logit_bias_path = "models/llm/ja-zh-only/logit_bias_pairs.json"
 # polystrata_dir = "C:/AI/polystrata"
 # polystrata_vram_reserve_mib = 768
 # polystrata_threads = 8

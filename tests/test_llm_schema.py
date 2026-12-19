@@ -217,3 +217,71 @@ def test_date_context_rolls_over_year_end():
         "tomorrow": "1月1日（金）",
         "day_after_tomorrow": "1月2日（土）",
     }
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("東京・札幌・静岡の天気と交通情報をお伝えします。", False),
+        ("嘘や噂に気をつけて、繋がる夜を楽しみましょう。", False),
+        ("交通信息です。", True),
+        ("这是天气预报", True),
+        ("안녕하십니까", True),
+        ("Привет", True),
+        ("出発の前に出行をチェック。", True),
+    ],
+)
+def test_non_japanese_script_guard(text, expected):
+    from discord_local_fm.core.llm_client import _has_non_japanese_script
+
+    assert _has_non_japanese_script(text) is expected
+
+
+async def test_polystrata_sampling_logit_bias_and_zh_retry(tmp_path):
+    bias_file = tmp_path / "logit_bias_pairs.json"
+    bias_file.write_text(json.dumps([[95742, False], [95814, -100.0]]), encoding="utf-8")
+    calls = []
+
+    def reply(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        assert body["temperature"] == 0.6
+        assert body["min_p"] == 0.05
+        assert body["presence_penalty"] == 0.0
+        assert body["logit_bias"] == [[95742, False], [95814, -100.0]]
+        if len(calls) == 1:
+            return _completion(
+                {
+                    "tracks": [TRACK],
+                    "announcements": [{"text": "交通信息です。", "style_caption": "穏やかに"}],
+                }
+            )
+        return _completion({"tracks": [TRACK], "announcements": [TALK]})
+
+    cfg = LlmConfig(backend="polystrata", logit_bias_path=bias_file)
+    client = LLMClient(cfg, transport=httpx.MockTransport(reply))
+    plan = await client.generate_batch(
+        DJ, BatchSettings(tracks_per_batch=1, announcements_per_batch=1), "jazz", now=NOW
+    )
+    assert not plan.fallback and len(calls) == 2
+    assert "非日本語文字が混入" in calls[1]["messages"][0]["content"]
+
+
+def test_native_command_sets_reasoning_guards(tmp_path):
+    from discord_local_fm.core.llm_session import _native_command
+    from discord_local_fm.engines import PolyStrata
+
+    runtime = tmp_path / "runtime.json"
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    _native_command(
+        PolyStrata(tmp_path),
+        LlmConfig(reasoning_budget_tokens=1024, reasoning_loop_recovery="wrap"),
+        httpx.URL("http://127.0.0.1:18088/v1"),
+        runtime,
+        tmp_path / "model.gguf",
+        pack,
+    )
+    data = json.loads(runtime.read_text(encoding="utf-8"))
+    assert data["reasoning_loop_recovery"] == "wrap"
+    assert data["reasoning_budget_tokens"] == 1024

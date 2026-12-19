@@ -406,6 +406,8 @@ async def test_native_runtime(native, reserve, threads):
         "host": "127.0.0.1",
         "port": 8080,
         "parallel": 1,
+        "reasoning_loop_recovery": "wrap",
+        "reasoning_budget_tokens": 1024,
     }
     assert native.runtime.name == "runtime.json" and not native.runtime.parent.exists()
     assert native.children[0].reaped

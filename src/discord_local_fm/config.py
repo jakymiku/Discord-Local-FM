@@ -94,6 +94,12 @@ class LlmConfig(BaseModel):
     polystrata_vram_reserve_mib: int = Field(default=768, ge=0)
     polystrata_threads: int = Field(default=8, ge=0)
     ram_experts_mib: int = Field(default=6144, ge=1024)
+    logit_bias_path: Path | None = None
+    temperature: float = Field(default=0.6, ge=0.0, le=2.0)
+    min_p: float = Field(default=0.05, ge=0.0, le=1.0)
+    presence_penalty: float = Field(default=0.0, ge=-2.0, le=2.0)
+    reasoning_budget_tokens: int = Field(default=1024, ge=0, le=8192)
+    reasoning_loop_recovery: Literal["off", "stop", "recover", "wrap"] = "wrap"
 
 
 class TtsConfig(BaseModel):
@@ -193,6 +199,7 @@ def load_app_config(path: Path) -> AppConfig:
         ("gpu", "yue2_bin"),
         ("llm", "polystrata_dir"),
         ("llm", "llama_server_bin"),
+        ("llm", "logit_bias_path"),
         ("intel", "rustxng_bin"),
     ):
         owner = getattr(config, section)
