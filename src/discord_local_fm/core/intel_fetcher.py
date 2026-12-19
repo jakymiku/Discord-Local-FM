@@ -106,6 +106,19 @@ _TRAFFIC = {
         "https://www.jartic.or.jp/",
     ),
 }
+_YAHOO_RAIL_AREAS = (
+    ("https://transit.yahoo.co.jp/diainfo/area/2", "北海道"),
+    ("https://transit.yahoo.co.jp/diainfo/area/3", "東北"),
+    ("https://transit.yahoo.co.jp/diainfo/area/4", "関東"),
+    ("https://transit.yahoo.co.jp/diainfo/area/5", "中部"),
+    ("https://transit.yahoo.co.jp/diainfo/area/6", "近畿"),
+    ("https://transit.yahoo.co.jp/diainfo/area/7", "九州"),
+    ("https://transit.yahoo.co.jp/diainfo/area/8", "中国"),
+    ("https://transit.yahoo.co.jp/diainfo/area/9", "四国"),
+)
+_CNEXCO_JAM = "https://www.c-nexco.co.jp/jam/"
+_RAIL_STATUS = re.compile(r"運転見合わせ|運転を見合わせ|運休|列車遅延|運転状況|運転計画")
+_HIGHWAY_ALERT = re.compile(r"通行止|予防的通行止め|渋滞|規制")
 _ARTICLE_HOSTS = {
     "general": {"news.yahoo.co.jp"},
     "game": {"www.4gamer.net"},
@@ -271,9 +284,17 @@ def _sources(category: str, render: bool, *, weather_scope: str = "major_cities"
         ]
     if category in _TRAFFIC:
         _, *pages = _TRAFFIC[category]
-        # Traffic claims must come from an operator's page, not search snippets.
+        # Prefer lightweight structured HTML feeds; keep operator pages for JS renderers.
+        static = (
+            [
+                _Source("rail", "yahoo_rail", url, label=area)
+                for url, area in _YAHOO_RAIL_AREAS
+            ]
+            if category == "rail"
+            else [_Source("highway", "nexco_alert", _CNEXCO_JAM)]
+        )
         primary = [_Source(category, "render", url) for url in pages] if render else []
-        return [*primary, *(_Source(category, "scrape", url) for url in pages)]
+        return [*static, *primary, *(_Source(category, "scrape", url) for url in pages)]
     else:
         query, feed, page = _NEWS[category]
         primary = [_Source(category, "rss", feed)]
@@ -372,9 +393,151 @@ def _rss(text: str):
         yield fields.get("title"), fields.get("description") or fields.get("summary"), link
 
 
+class _YahooRailTable(HTMLParser):
+    """Extract active disruption rows from Yahoo! Transit regional tables."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_trouble = 0
+        self.in_row = False
+        self.in_cell = False
+        self.cell: list[str] = []
+        self.row: list[str] = []
+        self.rows: list[tuple[str, str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        classes = dict(attrs).get("class") or ""
+        if tag == "div":
+            if self.in_trouble:
+                self.in_trouble += 1
+            elif "elmTblLstLine" in classes and "trouble" in classes:
+                self.in_trouble = 1
+        elif self.in_trouble:
+            if tag == "tr":
+                self.in_row = True
+                self.row = []
+            elif tag == "td" and self.in_row:
+                self.in_cell = True
+                self.cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if not self.in_trouble:
+            return
+        if tag == "td" and self.in_cell:
+            self.in_cell = False
+            self.row.append(" ".join("".join(self.cell).split()))
+        elif tag == "tr" and self.in_row:
+            self.in_row = False
+            if len(self.row) >= 3:
+                self.rows.append((self.row[0], self.row[1], self.row[2]))
+        elif tag == "div":
+            self.in_trouble -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self.in_cell:
+            self.cell.append(data)
+
+
+def _yahoo_rail(html: str, area: str):
+    parser = _YahooRailTable()
+    parser.feed(html)
+    parser.close()
+    for line, status, detail in parser.rows:
+        if not line or "平常運転" in status or "情報はありません" in detail:
+            continue
+        if not _RAIL_STATUS.search(status):
+            continue
+        prefix = f"{area}：" if area else ""
+        # Keep route sections while avoiding square brackets reserved for TTS tags.
+        route = line.replace("[", "（").replace("]", "）")
+        # Keep clipped snippets clearly marked so the LLM never guesses missing text.
+        note = detail[:-3].rstrip() + "…" if detail.endswith("...") else detail
+        yield f"{route}（{status}）", f"{prefix}{note}" if note else f"{prefix}{status}"
+
+
+class _CNexcoAlerts(HTMLParser):
+    """Extract road closure/restriction advisories from NEXCO Central's important notice list."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_list = False
+        self.in_dt = False
+        self.in_dd = False
+        self.hidden = 0
+        self.title: list[str] = []
+        self.body: list[str] = []
+        self.current_title = ""
+        self.items: list[tuple[str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        classes = dict(attrs).get("class") or ""
+        if tag == "dl" and "important--news" in classes:
+            self.in_list = True
+        elif not self.in_list:
+            return
+        elif tag in {"script", "style", "img"}:
+            if tag != "img":
+                self.hidden += 1
+        elif tag == "dt":
+            self.in_dt = True
+            self.title = []
+        elif tag == "dd":
+            self.in_dd = True
+            self.body = []
+        elif tag in {"p", "br", "li", "h2", "h3"} and self.in_dd:
+            self.body.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if not self.in_list:
+            return
+        if tag in {"script", "style"} and self.hidden:
+            self.hidden -= 1
+        elif tag == "dt" and self.in_dt:
+            self.in_dt = False
+            self.current_title = " ".join("".join(self.title).split())
+        elif tag == "dd" and self.in_dd:
+            self.in_dd = False
+            body = " ".join("".join(self.body).split())
+            if self.current_title:
+                self.items.append((self.current_title, body))
+            self.current_title = ""
+        elif tag == "dl":
+            self.in_list = False
+
+    def handle_data(self, data: str) -> None:
+        if not self.in_list or self.hidden:
+            return
+        if self.in_dt:
+            self.title.append(data)
+        elif self.in_dd:
+            self.body.append(data)
+
+
+def _nexco_alerts(html: str):
+    parser = _CNexcoAlerts()
+    parser.feed(html)
+    parser.close()
+    for title, body in parser.items:
+        # Drop web navigation prompts so FM scripts keep only factual advisory sentences.
+        sentences = [
+            s.strip()
+            for s in re.split(r"(?<=[。！？])|\s*[■●]\s*", body)
+            if s.strip() and "こちら" not in s and "クリック" not in s
+        ]
+        cleaned = " ".join(sentences)
+        if _HIGHWAY_ALERT.search(f"{title} {cleaned}"):
+            yield title, cleaned
+
+
 def _rows(source: _Source, text: str):
     if source.kind == "rss":
         yield from _rss(text)
+        return
+    if source.kind == "yahoo_rail":
+        yield from _yahoo_rail(text, source.label)
+        return
+    if source.kind == "nexco_alert":
+        yield from _nexco_alerts(text)
         return
     if source.kind == "render":
         page = _visible(text)
@@ -432,7 +595,7 @@ def _parse(source: _Source, text: str) -> list[IntelItem]:
                 source_url = str(article)
         if not label:
             continue
-        if cat in _TRAFFIC:
+        if cat in _TRAFFIC and source.kind not in {"yahoo_rail", "nexco_alert"}:
             line = f"{label} {detail}"
             pattern = (
                 r"(?:新幹線|線).*(?:遅延|運休|見合わせ)"

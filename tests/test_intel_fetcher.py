@@ -342,3 +342,46 @@ async def test_filters_rustxng_reference_engines_and_rail_boilerplate(tmp_path):
     items = await fetcher.fetch()
     assert [i.title for i in items if i.category == "ai"] == ["新しい技術発表"]
     assert [i.title for i in items if i.category == "rail"] == ["東北新幹線で運転見合わせ"]
+
+
+async def test_parses_yahoo_rail_table_and_cnexco_alerts(tmp_path):
+    yahoo_html = """
+    <div class="elmTblLstLine trouble"><table><tbody>
+      <tr><th>路線</th><th>状況</th><th>詳細</th></tr>
+      <tr><td><a href="/diainfo/196/0">身延線</a></td>
+        <td><span>列車遅延</span></td><td>甲府駅での接続待ち...</td></tr>
+      <tr><td><a href="/diainfo/1/0">山手線</a></td>
+        <td><span>平常運転</span></td><td>事故・遅延情報はありません</td></tr>
+    </tbody></table></div>
+    """
+    nexco_html = """
+    <section class="important--area"><dl class="important--news">
+      <dt><a>大雪による予防的通行止めの可能性区間のお知らせ</a></dt>
+      <dd><div class="emargency_body">
+        <p>E1東名等で予防的通行止めを実施する可能性があります。</p>
+        <p>詳しくはこちらをご覧ください。</p></div></dd>
+      <dt><a>アプリ更新のお知らせ</a></dt>
+      <dd><div class="emargency_body"><p>新機能を追加しました。</p></div></dd>
+    </dl></section>
+    """
+
+    def reply(request):
+        if request.url.host == "transit.yahoo.co.jp" and request.url.path.endswith("/5"):
+            return httpx.Response(200, text=yahoo_html)
+        if request.url.host == "www.c-nexco.co.jp":
+            return httpx.Response(200, text=nexco_html)
+        return httpx.Response(503)
+
+    fetcher = IntelFetcher(
+        IntelConfig(news_categories=[]),
+        cache_dir=tmp_path,
+        transport=httpx.MockTransport(reply),
+    )
+    items = await fetcher.fetch()
+    rail = [i for i in items if i.category == "rail"]
+    highway = [i for i in items if i.category == "highway"]
+    assert [(i.title, i.summary) for i in rail] == [
+        ("身延線（列車遅延）", "中部：甲府駅での接続待ち…")
+    ]
+    assert [i.title for i in highway] == ["大雪による予防的通行止めの可能性区間のお知らせ"]
+    assert "こちら" not in highway[0].summary and "E1東名" in highway[0].summary

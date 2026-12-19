@@ -113,3 +113,34 @@ def test_rejects_static_rail_boilerplate():
     real = _item("rail", "東北新幹線で運転見合わせ", source_url=url)
     assert select_corner_items([heading, intro, real]) == (real,)
     assert [c.item for c in build_bulletin([heading, intro, real], category="rail")] == [real]
+
+
+def test_selects_yahoo_rail_and_nexco_preventive_closure_balanced():
+    from discord_local_fm.core.bulletin import select_corner_items
+
+    delay = _item(
+        "rail",
+        "身延線（列車遅延）",
+        "中部：一部列車に遅れが出ています。",
+        "https://transit.yahoo.co.jp/diainfo/area/5",
+    )
+    suspend = _item(
+        "rail",
+        "中央本線（運転見合わせ）",
+        "中部：倒木の影響で運転見合わせ。",
+        "https://transit.yahoo.co.jp/diainfo/area/5",
+    )
+    preventive = _item(
+        "highway",
+        "大雪による予防的通行止めの可能性区間のお知らせ",
+        "E1東名等で予防的通行止めを実施する可能性があります。",
+        "https://www.c-nexco.co.jp/jam/",
+    )
+    cancelled = preventive.model_copy(
+        update={"summary": "予防的通行止めは解除されました。", "source_hash": "hash-cancelled"}
+    )
+    untrusted = preventive.model_copy(
+        update={"source_url": "https://evil.example/jam/", "source_hash": "hash-evil"}
+    )
+    selected = select_corner_items([delay, suspend, preventive, cancelled, untrusted])
+    assert selected == (preventive, suspend, delay)

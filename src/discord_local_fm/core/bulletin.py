@@ -17,10 +17,15 @@ _TRAFFIC_HOSTS = {
     "rail": {
         "traininfo.jreast.co.jp", "traininfo.jr-central.co.jp",
         "trafficinfo.westjr.co.jp", "www.jrkyushu.co.jp",
+        "transit.yahoo.co.jp",
     },
-    "highway": {"www.drivetraffic.jp", "www.jartic.or.jp"},
+    "highway": {"www.drivetraffic.jp", "www.jartic.or.jp", "www.c-nexco.co.jp"},
 }
-_MAJOR = re.compile(r"運転見合わせ|運転を見合わせ|運休|通行止め|\d+\s*(?:分|km).*?(?:遅れ|渋滞)")
+_MAJOR = re.compile(
+    r"運転見合わせ|運転を見合わせ|運休|列車遅延|予防的通行止め|通行止め|"
+    r"\d+\s*(?:分|km).*?(?:遅れ|渋滞)"
+)
+_CANCELLED = re.compile(r"解除|終了|ありません|ありませんでした")
 _UNCERTAIN = re.compile(
     r"平常|通常通り|見込み|可能性|おそれ|予想|解除|再開|終了|ありません|ありませんでした|"
     r"情報(?:を|の)?(?:お知らせ|ご案内)|遅延証明書|"
@@ -73,9 +78,18 @@ def _safe(text: str) -> bool:
 def _priority(text: str) -> int:
     if re.search(r"特別警報|警報|通行止め|見合わせ", text):
         return 3
-    if re.search(r"大雨|大雪|暴風|運休", text):
+    if re.search(r"大雨|大雪|暴風|運休|予防的通行止め", text):
         return 2
-    return int(bool(re.search(r"雨|雪|雷", text)))
+    return int(bool(re.search(r"雨|雪|雷|列車遅延", text)))
+
+
+def _is_preventive_closure(item: IntelItem, host: str | None, text: str) -> bool:
+    return (
+        item.category == "highway"
+        and host == "www.c-nexco.co.jp"
+        and "予防的通行止め" in text
+        and not _CANCELLED.search(text)
+    )
 
 
 def _round_robin(groups: dict[str, deque[IntelItem]], limit: int) -> list[IntelItem]:
@@ -105,9 +119,10 @@ def _area(item: IntelItem) -> str:
 
 def select_corner_items(
     items: Sequence[IntelItem], *, category: str | None = None,
-    max_weather: int = 5, max_traffic: int = 2, max_news: int = 4,
+    max_weather: int = 5, max_traffic: int = 3, max_news: int = 4,
 ) -> tuple[IntelItem, ...]:
-    weather, traffic = [], []
+    weather = []
+    traffic: dict[str, list[IntelItem]] = {"highway": [], "rail": []}
     news = {key: deque() for key in ("general", "tech", "game", "ai")}
     for item in items:
         if category is not None and category != item.category:
@@ -130,20 +145,25 @@ def select_corner_items(
                 weather.append(item)
         elif url.hostname in _TRAFFIC_HOSTS.get(item.category, ()):
             age = datetime.now(tz=item.fetched_at.tzinfo) - item.fetched_at
+            preventive = _is_preventive_closure(item, url.hostname, text)
             if (
                 0 <= age.total_seconds() <= 900
-                and not _UNCERTAIN.search(text)
+                and (preventive or not _UNCERTAIN.search(text))
                 and _MAJOR.search(text)
-                and re.search(r"線|高速|道|IC|JCT", text)
+                and (preventive or re.search(r"線|高速|道|IC|JCT", text))
             ):
-                traffic.append(item)
+                traffic[item.category].append(item)
 
     areas: dict[str, deque[IntelItem]] = {}
     for item in sorted(weather, key=lambda i: _priority(i.summary), reverse=True):
         areas.setdefault(_area(item), deque()).append(item)
+    traffic_groups = {
+        key: deque(sorted(group, key=lambda i: _priority(f"{i.title} {i.summary}"), reverse=True))
+        for key, group in traffic.items()
+    }
     return (
         *_round_robin(areas, max(0, max_weather)),
-        *traffic[:max(0, max_traffic)],
+        *_round_robin(traffic_groups, max(0, max_traffic)),
         *_round_robin(news, max(0, max_news)),
     )
 
@@ -170,19 +190,24 @@ def _candidate(item: IntelItem) -> BulletinCandidate | None:
         text = max(filter(_safe, relevant), key=_priority, default="")
         group = "weather"
     elif item.category in _TRAFFIC_HOSTS:
-        if not item.source_url or urlsplit(item.source_url).hostname not in (
-            _TRAFFIC_HOSTS[item.category]
-        ):
+        host = urlsplit(item.source_url).hostname if item.source_url else None
+        if host not in _TRAFFIC_HOSTS[item.category]:
             return None
         age = datetime.now(tz=item.fetched_at.tzinfo) - item.fetched_at
         if not 0 <= age.total_seconds() <= 900:
             return None
+        full = f"{title} {item.summary}"
+        preventive = _is_preventive_closure(item, host, full)
         # A status must include the route and the disruption in the same source span.
-        if _UNCERTAIN.search(f"{title} {item.summary}"):
+        if not preventive and _UNCERTAIN.search(full):
             return None
         text = next(
-            (x for x in (title, *summary) if _safe(x) and _MAJOR.search(x)
-             and re.search(r"線|高速|道|IC|JCT", x)), ""
+            (
+                x for x in (title, *summary)
+                if _safe(x) and _MAJOR.search(x)
+                and (preventive or re.search(r"線|高速|道|IC|JCT", x))
+            ),
+            "",
         )
         group = "traffic"
     else:
