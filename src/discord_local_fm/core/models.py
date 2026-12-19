@@ -78,6 +78,7 @@ class TrackRequest(BaseModel):
 
 
 class TrackMetadata(BaseModel):
+    is_request: bool = False
     filename: str
     title: str
     mood: str

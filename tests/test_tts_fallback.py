@@ -40,6 +40,12 @@ def test_readings_protect_annotations():
     assert normalize_tts_readings("20日間、2月21日") == "20日間、2月21日"
 
 
+def test_proper_noun_period_requires_adjacent_continuation():
+    parts = ["モーニング娘。のリーダーが発表しました。", "モー娘。が卒業します。", "次です。"]
+    assert split_tts_sentences("".join(parts)) == parts
+    assert split_tts_sentences("モー娘。 のちほど。") == ["モー娘。", "のちほど。"]
+
+
 def test_sentences_keep_quotes_and_tags():
     assert split_tts_sentences(
         "[warm, gentle]\r\n「はい！？」「えっ？」[Pause]\n"
@@ -182,6 +188,19 @@ def test_worker_reuses_and_unloads_runtime(monkeypatch, fail):
         api.save_wav.assert_called_once()
     api.InferenceRuntime.from_key.assert_called_once()
     runtime.unload.assert_called_once()
+    if fail:
+        return
+
+    api.reset_mock()
+    job["clips"] = [
+        {"sentences": job.pop("sentences"), "output_wav": job.pop("output_wav")},
+        {"sentences": ["三。"], "output_wav": "second.wav"},
+    ]
+    _irodori_batch.render(job)
+    assert runtime.synthesize.call_count == 3
+    assert [call.args[0] for call in api.save_wav.call_args_list] == ["out.wav", "second.wav"]
+    api.InferenceRuntime.from_key.assert_called_once()
+    runtime.unload.assert_called_once()
 
 
 @pytest.fixture
@@ -214,6 +233,65 @@ class FakeRunner:
         self.jobs.append(job)
         self.now += self.full_sec if job.mode == "full" else 1
         write_wav(job.output_path)
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+async def test_many_one_worker_and_validate_before_publish(tmp_path, dj, monkeypatch, invalid):
+    package = tmp_path / "irodori_tts"
+    package.mkdir()
+    (package / "inference_runtime.py").touch()
+    paths = (tmp_path / "infer.py", tmp_path / "python.exe")
+    monkeypatch.setattr(tts_engine, "_irodori_paths", lambda: paths)
+    engine = TtsEngine(AppConfig(), GpuArbiter(RadioState()), refs_dir=tmp_path / "refs")
+    engine.refs_dir.mkdir()
+    write_wav(engine.refs_dir / "ref_dj_1.wav")
+    items = [("一。二。", tmp_path / "1.wav"), ("三。", tmp_path / "2.wav")]
+    for _, path in items:
+        path.write_bytes(b"old")
+    calls = []
+
+    async def capture(args, **kwargs):
+        assert engine.arbiter.state.active_gpu_slot == GpuSlot.TTS
+        assert Path(args[2]).name == "_irodori_batch.py"
+        payload = json.loads(Path(args[-1].split("=", 1)[1]).read_text(encoding="utf-8"))
+        calls.append(payload)
+        clips = payload["clips"]
+        assert [clip["sentences"] for clip in clips] == [["一。", "二。"], ["三。"]]
+        for index, clip in enumerate(clips):
+            path = Path(clip["output_wav"])
+            assert path != items[index][1]
+            if invalid and index:
+                path.write_bytes(b"bad")
+            else:
+                write_wav(path, index + 1)
+
+    monkeypatch.setattr(tts_engine, "run_process", capture)
+    if invalid:
+        with pytest.raises(ValueError):
+            await engine.synthesize_many(items, dj)
+        assert all(path.read_bytes() == b"old" for _, path in items)
+        assert engine.mean_rtf("turbo") is None
+    else:
+        results = await engine.synthesize_many(items, dj)
+        assert [tts_engine._wav_duration(r.audio_path) for r in results] == [1, 2]
+        assert engine.arbiter.state.last_tts_mode == "turbo"
+        assert engine.arbiter.state.last_tts_rtf == engine.mean_rtf("turbo") == results[0].rtf
+    assert len(calls) == 1
+
+
+async def test_many_custom_runner(tmp_path, dj, monkeypatch):
+    runner = FakeRunner(tmp_path)
+    engine = runner.engine
+    lease = Mock(wraps=engine.arbiter.run)
+    monkeypatch.setattr(engine.arbiter, "run", lease)
+    items = [("あ" * 380, tmp_path / "a.wav"), ("い" * 380, tmp_path / "b.wav")]
+    with pytest.raises(ValueError):
+        await engine.synthesize_many([items[0], ("[pause]", items[1][1])], dj)
+    assert not runner.jobs
+    results = await engine.synthesize_many(items, dj, remaining_sec=110)
+    lease.assert_called_once()
+    assert [r.mode for r in results] == ["turbo", "turbo"]
+    assert [r.audio_path for r in results] == [path for _, path in items]
 
 
 def test_default_tts_mode():

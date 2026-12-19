@@ -1,4 +1,4 @@
-"""Deadline-aware Irodori-TTS v5 synthesis, one foreground process per clip."""
+"""Deadline-aware Irodori-TTS v5 synthesis, one foreground process per batch."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ import re
 import struct
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from statistics import fmean
@@ -29,6 +30,7 @@ _REFERENCE_TEXT = (
 
 
 _TAG = re.compile(r"\[[^\]]*\]|<[^>]*>")
+_CONTINUATION = re.compile(r"[のがをにはでともやへら]|から|まで|より|って|さん|ちゃん|くん|たち")
 _SPOKEN = re.compile(r'[^\s。！？!?」』）)”"、，]')
 _DAY_READINGS = {
     "1": "ついたち", "2": "ふつか", "3": "みっか", "4": "よっか", "5": "いつか",
@@ -79,6 +81,8 @@ def split_tts_sentences(text: str, *, max_chars: int = 80) -> list[str]:
     start = 0
     for match in boundaries.finditer(text):
         if _TAG.fullmatch(match[0]):
+            continue
+        if match[0] == "。" and _CONTINUATION.match(text, match.end()):
             continue
         part = pending + text[start:match.end()].strip()
         start = match.end()
@@ -151,7 +155,7 @@ class TtsResult:
     rtf: float
 
 
-async def _run_irodori(job: TtsJob) -> None:
+def _irodori_paths() -> tuple[Path, Path]:
     """Use a trusted, separately installed Irodori checkout and already cached models."""
     engines = resolve_engines(AppConfig())
     try:
@@ -161,6 +165,17 @@ async def _run_irodori(job: TtsJob) -> None:
         raise RuntimeError(
             "Verify IRODORI_INFER_PY and IRODORI_PYTHON with --check-engines"
         ) from exc
+    return script, python
+
+
+def _has_runtime(script: Path) -> bool:
+    return (script.parent / "irodori_tts" / "inference_runtime.py").is_file()
+
+
+async def _run_irodori(
+    job: TtsJob, *, clips: Sequence[TtsJob] = (), paths: tuple[Path, Path] | None = None
+) -> None:
+    script, python = paths or _irodori_paths()
     if job.checkpoint_path is not None:
         checkpoint = str(check_model_reference(job.checkpoint_path))
         model_arg = f"--checkpoint={checkpoint}"
@@ -171,20 +186,20 @@ async def _run_irodori(job: TtsJob) -> None:
         raise ValueError("Expected a local checkpoint file or a cached Hugging Face ID")
 
     env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
-    if (
-        job.num_candidates == 1
-        and job.seconds is None
-        and (script.parent / "irodori_tts" / "inference_runtime.py").is_file()
-    ):
-        sentences = split_tts_sentences(normalize_tts_readings(job.text))
-        if not sentences:
-            raise ValueError("Expected spoken sentences")
+    if clips or (job.num_candidates == 1 and job.seconds is None and _has_runtime(script)):
+        outputs = []
+        for clip in clips or [job]:
+            sentences = split_tts_sentences(normalize_tts_readings(clip.text))
+            if not sentences:
+                raise ValueError("Expected spoken sentences")
+            outputs.append({
+                "sentences": sentences, "output_wav": str(clip.output_path.absolute())
+            })
         payload = {
             "irodori_dir": str(script.parent.absolute()),
             "checkpoint_path": checkpoint,
             "hf_checkpoint": job.checkpoint if checkpoint is None else None,
-            "sentences": sentences,
-            "output_wav": str(job.output_path.absolute()),
+            **({"clips": outputs} if clips else outputs[0]),
             "style_caption": job.style_caption,
             "ref_wav": str(job.ref_wav.absolute()) if job.ref_wav else None,
             "voice_caption": job.voice_caption if not job.ref_wav else None,
@@ -201,7 +216,7 @@ async def _run_irodori(job: TtsJob) -> None:
         try:
             with stream:
                 json.dump(payload, stream, ensure_ascii=False)
-            await run_process(args, timeout=300, cwd=script.parent, env=env)
+            await run_process(args, timeout=300 * len(outputs), cwd=script.parent, env=env)
         finally:
             path.unlink(missing_ok=True)
         return
@@ -437,8 +452,8 @@ class TtsEngine:
         urgent: bool = False,
         force_full: bool = False,
     ) -> TtsMode:
-        if not 0 < duration_sec <= 60:
-            raise ValueError("Irodori speech must be between 0 and 60 seconds")
+        if not math.isfinite(duration_sec) or duration_sec <= 0:
+            raise ValueError("Expected a positive finite speech duration")
         margin = self.config.gpu.tts_safety_margin_sec
         for value in (remaining_sec, music_est_sec, llm_est_sec, margin):
             if value is not None and (not math.isfinite(value) or value < 0):
@@ -467,6 +482,36 @@ class TtsEngine:
         rtf = elapsed / duration
         self._history[job.mode].append(rtf)
         return TtsResult(target, job.mode, duration, elapsed, rtf)
+
+    async def _render_many(self, jobs: list[TtsJob]) -> list[TtsResult]:
+        if len(jobs) == 1 or self._runner is not _run_irodori:
+            return [await self._render(job) for job in jobs]
+        paths = _irodori_paths()
+        if not _has_runtime(paths[0]):
+            return [await self._render(job) for job in jobs]
+
+        # Stage beside each destination so every replace stays on the same volume.
+        with ExitStack() as stack:
+            staged = []
+            for job in jobs:
+                parent = job.output_path.parent
+                parent.mkdir(exist_ok=True, parents=True)
+                folder = stack.enter_context(TemporaryDirectory(dir=parent, prefix=".tts-"))
+                staged.append(replace(job, output_path=Path(folder) / "speech.wav"))
+            start = self._clock()
+            await _run_irodori(staged[0], clips=staged, paths=paths)
+            elapsed = self._clock() - start
+            durations = [_wav_duration(job.output_path) for job in staged]
+            for temp, job in zip(staged, jobs, strict=True):
+                temp.output_path.replace(job.output_path)
+
+        # Attribute shared runtime cost in proportion to each clip's airtime.
+        rtf = elapsed / sum(durations)
+        self._history[jobs[0].mode].append(rtf)
+        return [
+            TtsResult(job.output_path, job.mode, duration, duration * rtf, rtf)
+            for job, duration in zip(jobs, durations, strict=True)
+        ]
 
     def _reference_path(self, dj: DJPersona) -> Path:
         if not re.fullmatch(r"[\w-]{1,64}", dj.dj_id):
@@ -518,9 +563,27 @@ class TtsEngine:
         force_full: bool = False,
     ) -> TtsResult:
         """Duration is a scheduling estimate only. Let Irodori predict the actual speech length."""
-        style = style_caption if style_caption is not None else dj.default_style_caption
+        if duration_sec is not None and not 0 < duration_sec <= 60:
+            raise ValueError("Irodori speech must be between 0 and 60 seconds")
+        results = await self._synthesize(
+            [(text, output_path)], dj, style_caption=style_caption, remaining_sec=remaining_sec,
+            duration_sec=duration_sec, music_est_sec=music_est_sec, llm_est_sec=llm_est_sec,
+            urgent=urgent, force_full=force_full,
+        )
+        return results[0]
+
+    async def synthesize_many(
+        self, items: Sequence[tuple[str, Path]], dj: DJPersona, *,
+        style_caption: str | None = None, remaining_sec: float | None = None,
+        urgent: bool = False, force_full: bool = False,
+    ) -> list[TtsResult]:
+        return await self._synthesize(
+            items, dj, style_caption=style_caption, remaining_sec=remaining_sec,
+            urgent=urgent, force_full=force_full,
+        )
+
+    def _estimate_clip(self, text: str, output_path: Path) -> float:
         _validate_text(text)
-        _validate_text(style)
         if (
             output_path.suffix.lower() != ".wav"
             or output_path.is_symlink()
@@ -530,11 +593,27 @@ class TtsEngine:
         spoken = _TAG.sub("", text).strip()
         if not spoken:
             raise ValueError("Expected speech in addition to inline tags")
+        return max(1.0, len(spoken) / 6.0)
+
+    async def _synthesize(
+        self, items: Sequence[tuple[str, Path]], dj: DJPersona, *,
+        style_caption: str | None, remaining_sec: float | None,
+        urgent: bool, force_full: bool, duration_sec: float | None = None,
+        music_est_sec: float = 0, llm_est_sec: float = 0,
+    ) -> list[TtsResult]:
+        items = tuple(items)
+        if not items:
+            return []
+        style = style_caption if style_caption is not None else dj.default_style_caption
+        _validate_text(style)
+        estimate = sum(self._estimate_clip(text, path) for text, path in items)
+        if len({path.resolve() for _, path in items}) != len(items):
+            raise ValueError("Duplicate TTS output path")
         if duration_sec is None:
-            duration_sec = max(1.0, len(spoken) / 6.0)
+            duration_sec = estimate
         submitted = self._clock()
 
-        async def generate() -> TtsResult:
+        async def generate() -> list[TtsResult]:
             # Waiting for another generation consumes airtime, not inference time.
             remaining = remaining_sec
             if remaining is not None and remaining >= 0:
@@ -557,7 +636,7 @@ class TtsEngine:
                 checkpoint, checkpoint_path = tts.turbo_checkpoint, tts.turbo_checkpoint_path
             else:
                 checkpoint, checkpoint_path = tts.full_checkpoint, tts.full_checkpoint_path
-            result = await self._render(
+            jobs = [
                 TtsJob(
                     text=text,
                     style_caption=style,
@@ -572,9 +651,11 @@ class TtsEngine:
                     ref_wav=ref,
                     sentence_pause_sec=tts.sentence_pause_sec,
                 )
-            )
-            self.arbiter.state.last_tts_mode = result.mode
-            self.arbiter.state.last_tts_rtf = result.rtf
-            return result
+                for text, output_path in items
+            ]
+            results = await self._render_many(jobs)
+            self.arbiter.state.last_tts_mode = mode
+            self.arbiter.state.last_tts_rtf = results[-1].rtf
+            return results
 
         return await self.arbiter.run(GpuSlot.TTS, generate)

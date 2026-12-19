@@ -282,6 +282,18 @@ class RadioController:
         self.config.intel.enabled = enabled
         return enabled
 
+    def set_fallback_playback(
+        self, *, order: Literal["sequential", "random"] | None = None,
+        exclude_requests: bool | None = None,
+    ) -> tuple[str, bool]:
+        discord = self.config.discord
+        options = {"fallback_track_order": order, "fallback_exclude_requests": exclude_requests}
+        changes = {key: value for key, value in options.items() if value is not None}
+        validated = DiscordConfig.model_validate(discord.model_dump() | changes)
+        discord.fallback_track_order = validated.fallback_track_order
+        discord.fallback_exclude_requests = validated.fallback_exclude_requests
+        return discord.fallback_track_order, discord.fallback_exclude_requests
+
     def set_intel_corner(
         self, *, mode: Literal["corner", "short"] | None = None,
         weather_count: int | None = None, news_count: int | None = None,

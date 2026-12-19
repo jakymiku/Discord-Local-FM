@@ -183,7 +183,7 @@ async def test_news_corner_schema_and_untrusted_body(bad):
         assert "time" not in json.loads(user["content"])["now"]
         assert "dates.today" in prompt and "『今日』『明日』" in prompt
         assert "細かい分単位の現在時刻は絶対に言わない" in prompt
-        assert "4パート" in prompt and DJ.news_style_caption in prompt
+        assert "全6パート（合計960〜1560文字目安" in prompt and DJ.news_style_caption in prompt
         assert "英語のASCII文字" not in prompt and "曲名は日本語" not in prompt
         assert "架空の曲名や英語の音楽ジャンル・楽器説明は絶対に書かない" in prompt
         assert json.loads(user["content"])["items"][0]["body"] == "文" * 1200

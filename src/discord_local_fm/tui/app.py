@@ -739,7 +739,16 @@ class AdminDialog(ConfigDialog):
 
 class SettingsDialog(ConfigDialog):
     _modes = {"corner": "たっぷり要約 (corner)", "short": "短い速報 (short)"}
-    _parts = {1: "1 (短め)", 2: "2 (標準)", 3: "3 (約2分)", 4: "4 (たっぷり)"}
+    _parts = {
+        1: "1 (短め)", 2: "2 (コンパクト)", 3: "3 (約2分)",
+        4: "4 (長め)", 5: "5 (約3分・推奨)", 6: "6 (たっぷり)",
+    }
+    _fallback = {
+        ("random", True): "ランダム（リクエスト除く）",
+        ("random", False): "ランダム（全過去曲）",
+        ("sequential", True): "順番どおり（リクエスト除く）",
+        ("sequential", False): "順番どおり",
+    }
 
     def options(self):
         cfg = self.controller.config
@@ -768,6 +777,9 @@ class SettingsDialog(ConfigDialog):
             ("weather", f"天気の地点数  {cfg.intel.corner_max_weather} 都市"),
             ("news", f"ニュース件数  {cfg.intel.corner_max_news} 件"),
             ("parts", f"コーナー長さ  {self._parts[cfg.intel.corner_target_parts]}"),
+            ("fallback", "待機・起動時の過去曲  " + self._fallback[
+                discord.fallback_track_order, discord.fallback_exclude_requests
+            ]),
             ("tts", f"TTS 優先モード  {tts_mode}"),
             ("reset_mood", "曲調を初期設定に戻す"),
         ]
@@ -801,6 +813,8 @@ class SettingsDialog(ConfigDialog):
                 choices = [(str(n), f"{n} 都市") for n in (0, 1, 2, 3, 5)]
             elif key == "news":
                 choices = [(str(n), f"{n} 件") for n in (0, 1, 2, 4, 6)]
+            elif key == "fallback":
+                choices = [(str(i), label) for i, label in enumerate(self._fallback.values())]
             elif key == "parts":
                 choices = [(str(n), label) for n, label in self._parts.items()]
             else:
@@ -829,6 +843,9 @@ class SettingsDialog(ConfigDialog):
             self.controller.set_intel_corner(news_count=int(value))
         elif key == "parts":
             self.controller.set_intel_corner(target_parts=int(value))
+        elif key == "fallback":
+            order, exclude = list(self._fallback)[int(value)]
+            self.controller.set_fallback_playback(order=order, exclude_requests=exclude)
         else:
             self.controller.apply_yue2_reserve()
         self.save()

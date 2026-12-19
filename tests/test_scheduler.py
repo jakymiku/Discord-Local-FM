@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from discord_local_fm.config import AppConfig
+from discord_local_fm.core.catalog import record_generated
 from discord_local_fm.core.controller import RadioController
 from discord_local_fm.core.models import (
     BatchProfile,
@@ -38,6 +39,30 @@ async def titles(scheduler: Scheduler, count: int) -> list[str]:
         await scheduler.prefetch()
         result.append((await scheduler.next_segment()).title)
     return result
+
+
+async def test_random_fallback_lru(radio, tmp_path, monkeypatch):
+    paths = [clip(tmp_path, name).audio_path for name in "abc"]
+    monkeypatch.setattr("discord_local_fm.core.scheduler.track_candidates", lambda root: paths)
+    draw = Mock(side_effect=[0.8, 0.2, 0.5] * 4)
+    monkeypatch.setattr("discord_local_fm.core.scheduler.random.random", draw)
+    assert radio.set_fallback_playback(order="random") == ("random", False)
+    scheduler = Scheduler(radio, data_dir=tmp_path)
+    assert await titles(scheduler, 4) == ["b", "c", "a", "b"]
+
+
+async def test_request_fallback_pool(radio, tmp_path):
+    assert radio.set_fallback_playback(exclude_requests=True) == ("sequential", True)
+    with pytest.raises(ValueError):
+        radio.set_fallback_playback(order="bad", exclude_requests=False)
+    for name, theme in [("a", None), ("b", "空")]:
+        path = clip(tmp_path, name).audio_path
+        req = TrackRequest(request_id=name, requester="listener", mood="jazz", lyrics_theme=theme)
+        record_generated(tmp_path, path, req, name, "ace", is_request=not theme)
+    scheduler = Scheduler(radio, data_dir=tmp_path)
+    assert await titles(scheduler, 2) == ["a", "b"]
+    clip(tmp_path, "c")
+    assert await titles(scheduler, 2) == ["c", "c"]
 
 
 async def test_prefetch_logs_safe_location_and_retries(radio, tmp_path, caplog):

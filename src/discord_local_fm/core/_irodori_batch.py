@@ -1,4 +1,4 @@
-"""Run directly in the Irodori environment, with one runtime per clip."""
+"""Run directly in the Irodori environment, with one runtime per job."""
 
 import argparse
 import json
@@ -43,16 +43,17 @@ def render(job):
     }
     runtime = InferenceRuntime.from_key(key)
     try:
-        chunks = []
-        rate = None
-        for sentence in job["sentences"]:
-            result = runtime.synthesize(SamplingRequest(text=sentence, **options), log_fn=None)
-            if rate is not None and rate != result.sample_rate:
-                raise ValueError("Inconsistent sentence sample rates")
-            rate = result.sample_rate
-            chunks.append(result.audio.detach().cpu())
-        audio = join_pcm_chunks(chunks, rate, job["pause_sec"], job["peak_limit"])
-        save_wav(job["output_wav"], audio, rate)
+        for clip in job.get("clips", [job]):
+            chunks = []
+            rate = None
+            for sentence in clip["sentences"]:
+                result = runtime.synthesize(SamplingRequest(text=sentence, **options), log_fn=None)
+                if rate is not None and rate != result.sample_rate:
+                    raise ValueError("Inconsistent sentence sample rates")
+                rate = result.sample_rate
+                chunks.append(result.audio.detach().cpu())
+            audio = join_pcm_chunks(chunks, rate, job["pause_sec"], job["peak_limit"])
+            save_wav(clip["output_wav"], audio, rate)
     finally:
         runtime.unload()
 

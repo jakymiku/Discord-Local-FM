@@ -23,6 +23,8 @@ class GuildEntry(BaseModel):
 
 
 class DiscordConfig(BaseModel):
+    fallback_track_order: Literal["sequential", "random"] = "sequential"
+    fallback_exclude_requests: bool = False
     guilds: list[GuildEntry] = Field(default_factory=list)
     admin_user_ids: list[Annotated[int, Field(gt=0, lt=2**64)]] = Field(default_factory=list)
     idle_disconnect_sec: int = Field(default=60, ge=0, le=3600)
@@ -124,7 +126,7 @@ class PrebakeConfig(BaseModel):
 class IntelConfig(BaseModel):
     enabled: bool = False
     bulletin_mode: Literal["corner", "short"] = "corner"
-    corner_target_parts: int = Field(default=3, ge=1, le=4)
+    corner_target_parts: int = Field(default=5, ge=1, le=6)
     corner_max_weather: int = Field(default=5, ge=0, le=5)
     corner_max_news: int = Field(default=4, ge=0, le=6)
     rustxng_url: str = "http://127.0.0.1:29483"

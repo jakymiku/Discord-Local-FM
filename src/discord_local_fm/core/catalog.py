@@ -69,12 +69,15 @@ def record_track_metadata(data_dir: Path, meta: TrackMetadata) -> None:
             temp.unlink(missing_ok=True)
 
 
-def record_generated(root: Path, path: Path, req: TrackRequest, title: str, engine: str) -> None:
+def record_generated(
+    root: Path, path: Path, req: TrackRequest, title: str, engine: str, *, is_request: bool = False
+) -> None:
     meta = TrackMetadata(
         filename=path.name,
         title=title,
         mood=req.mood,
         theme=req.lyrics_theme,
+        is_request=is_request,
         lyrics_mode=req.lyrics_mode,
         duration_sec=req.duration_sec,
         engine=engine,

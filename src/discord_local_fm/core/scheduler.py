@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
 import time
 import traceback
@@ -261,11 +262,18 @@ class Scheduler:
         return None
 
     def _repeat(self) -> ShowSegment | None:
-        def order(path: Path) -> tuple[int, str]:
-            return self._last_played.get(path, -1), path.name
-
+        config = self.controller.config.discord
         catalog = load_track_catalog(self.data_dir)
-        for path in sorted(track_candidates(self.data_dir), key=order):
+        paths = list(track_candidates(self.data_dir))
+        if config.fallback_exclude_requests:
+            requests = {name for name, meta in catalog.items() if meta.is_request or meta.theme}
+            paths = [path for path in paths if path.name not in requests] or paths
+
+        def order(path: Path) -> tuple[int, str | float]:
+            tie = random.random() if config.fallback_track_order == "random" else path.name
+            return self._last_played.get(path, -1), tie
+
+        for path in sorted(paths, key=order):
             try:
                 meta = catalog.get(path.name)
                 return self._checked(

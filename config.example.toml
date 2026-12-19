@@ -2,6 +2,8 @@
 default_tui = true              # dlfm --headless 指定時のみTUIを無効化
 
 [discord]
+fallback_track_order = "random"      # 起動時・生成待ちの過去曲選択: "random" | "sequential"
+fallback_exclude_requests = true     # 起動時・生成待ちの過去曲から過去のリクエスト曲を除外
 default_mood = "lo-fi chill radio, soft drums, warm keys, gentle bass"
 default_volume_percent = 70     # 10〜150%
 guild_id = 0                    # Discord起動には正のテストサーバーIDが必要（0なら起動拒否）
@@ -94,7 +96,7 @@ always_use_full_tts = true
 [intel]
 enabled = false # 公開ソースの取得を明示的に有効にする場合のみ true
 bulletin_mode = "corner" # corner は約2分のニュース・天気コーナー、short は短い速報
-corner_target_parts = 3 # コーナーの分割数の目安（1〜4、通常は3）
+corner_target_parts = 5 # コーナーの分割数の目安（1〜6、既定は5で約3分〜3分半）
 corner_max_weather = 5 # 天気の地点数（0〜5、0で省略。既定は東京・大阪・名古屋・札幌・福岡）
 corner_max_news = 4 # ニュース件数（0〜6、0で省略）
 rustxng_url = "http://127.0.0.1:29483"

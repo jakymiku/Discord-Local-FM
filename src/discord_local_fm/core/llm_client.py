@@ -161,11 +161,11 @@ class Announcement(_Speech):
 
 
 class _CornerPart(_Speech):
-    text: str = Field(min_length=20, max_length=280)
+    text: str = Field(min_length=20, max_length=380)
 
 
 class _NewsCorner(_Strict):
-    parts: list[_CornerPart] = Field(min_length=1, max_length=4)
+    parts: list[_CornerPart] = Field(min_length=1, max_length=6)
 
 
 class _Batch(_Strict):
@@ -391,12 +391,17 @@ class LLMClient:
 
     async def generate_news_corner(
         self, dj: DJPersona, items: Sequence[IntelItem], *,
-        target_parts: int = 3, now: datetime | None = None,
+        target_parts: int = 5, now: datetime | None = None,
     ) -> Bulletin | None:
         if not items:
             return None
-        target_parts = max(1, min(4, target_parts))
-        duration = "短く" if target_parts == 1 else "約2分（合計450〜700文字目安）で"
+        target_parts = max(1, min(6, target_parts))
+        duration = "短く" if target_parts == 1 else "丁寧に"
+        length = (
+            "全1パート（100〜320文字、改行なし）" if target_parts == 1 else
+            f"全{target_parts}パート（合計{target_parts * 160}〜{target_parts * 260}文字目安、"
+            "各パート120〜320文字・改行なし）"
+        )
         prompt = (
             f" DJ設定: {clean_text(dj.persona_prompt, 800)}。"
             f"報道時の話し方: {clean_text(dj.news_style_caption, 100)}。"
@@ -409,14 +414,18 @@ class LLMClient:
             "『明後日』は dates.day_after_tomorrow と一致する日付のみに使う。"
             "それ以外の日付（例: 4日後や来週）を絶対に『今日』『明日』『明後日』と言い換えず、"
             "資料どおりの『○月○日』で読む。迷ったら言い換えず資料の日付表記をそのまま使う。"
-            f"締めまで全{target_parts}パート（各100〜260文字、改行なし）に収め、余談のパートは足さない。"
+            f"締めまで{length}に収め、余談のパートは足さない。"
             "各パートの上限を優先し、資料が少なければ短くする。"
-            "気象庁の予報本文を地域ごとにわかりやすく要約し、次に交通情報を伝える。"
-            "交通はrailまたはhighwayの資料に主要な乱れがある場合のみ。"
+            "まず気象庁の予報を全都市分、地域ごとにまとめ、後のパートで同じ地域を繰り返さない。"
+            "次に交通情報を伝えるのはrailまたはhighwayの資料に主要な乱れがある場合のみ。"
             "予防的通行止めなど『可能性があります』と記された道路規制は断定せず可能性として伝える。"
             "資料にない分野は省き、「平常運転」などとは絶対に言わない。"
             "続いて、渡されたニュース（general、tech、game、aiなど）の各記事の要点を"
-            "分野に偏りなく、わかりやすく伝える。"
+            "一件ずつ漏れなく、背景や具体的な内容まで自然な話し言葉で伝える。"
+            "各記事でゲームや作品のタイトル、製品名、企業名など何の話かを必ず明示し、"
+            "タイトルや主語を絶対に省略しない。英語の固有名詞や略称は自然なカタカナで読む"
+            "（OM SYSTEM→オーエムシステム、PEN→ペン）。記号や道路番号も耳でわかる表現にする"
+            "（E1東名→東名高速）。"
             "架空の曲名や英語の音楽ジャンル・楽器説明は絶対に書かない。"
             "締めは「以上、ニュースと天気のコーナーでした。それでは次の曲をお楽しみください。」"
             "のように簡潔に結ぶ。"

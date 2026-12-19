@@ -29,6 +29,7 @@ from discord_local_fm.core.models import (
 from discord_local_fm.core.prebaker import Prebaker, ShowPlan, ShowScript, show_planner
 from discord_local_fm.core.runtime import LocalRuntime, build_local_runtime
 from discord_local_fm.core.scheduler import Scheduler
+from discord_local_fm.core.tts_engine import TtsResult
 from discord_local_fm.engines import resolve_engines
 
 
@@ -210,7 +211,8 @@ class Station:
         return await self.runtime.music.generate(req, caption, lyrics=lyrics)
 
     async def _track(
-        self, req: TrackRequest, caption: str, title: str, lyrics: str | None = None
+        self, req: TrackRequest, caption: str, title: str, lyrics: str | None = None,
+        *, is_request: bool = False,
     ) -> ShowSegment:
         self._live()
         remaining = self.scheduler.remaining()
@@ -235,9 +237,29 @@ class Station:
             req,
             title,
             getattr(self.runtime.music, "last_engine", "yue2" if use else "ace"),
+            is_request=is_request,
         )
         self.scheduler.remember(path, req.duration_sec)
         return ShowSegment(kind="track", audio_path=path, title=title)
+
+    def _voice_path(self) -> Path:
+        self._live()
+        for folder in (self.data_dir / "voices", self.data_dir / "refs"):
+            if folder.is_symlink() or folder.is_junction():
+                raise ValueError("Linked speech directories are not supported")
+        return self.data_dir / "voices" / f"live_{secrets.token_hex(12)}.wav"
+
+    async def _speak_many(
+        self, dj: DJPersona, texts: tuple[str, ...], style: str, bed: Path | None,
+        *, bulletin: tuple[IntelItem, ...] = (),
+    ) -> list[ShowSegment]:
+        if len(texts) <= 1 or not hasattr(self.runtime.tts, "synthesize_many"):
+            return [await self._speak(dj, text, style, bed, bulletin=bulletin) for text in texts]
+        results = await self.runtime.tts.synthesize_many(
+            [(text, self._voice_path()) for text in texts], dj,
+            style_caption=style, remaining_sec=self.scheduler.remaining(),
+        )
+        return [self._speech_segment(dj, speech, bed, bulletin) for speech in results]
 
     async def _speak(
         self,
@@ -248,14 +270,15 @@ class Station:
         *,
         bulletin: tuple[IntelItem, ...] = (),
     ) -> ShowSegment:
-        self._live()
-        for folder in (self.data_dir / "voices", self.data_dir / "refs"):
-            if folder.is_symlink() or folder.is_junction():
-                raise ValueError("Linked speech directories are not supported")
-        output = self.data_dir / "voices" / f"live_{secrets.token_hex(12)}.wav"
+        output = self._voice_path()
         speech = await self.runtime.tts.synthesize(
             text, dj, output, style_caption=style, remaining_sec=self.scheduler.remaining()
         )
+        return self._speech_segment(dj, speech, bed, bulletin)
+
+    def _speech_segment(
+        self, dj: DJPersona, speech: TtsResult, bed: Path | None, bulletin: tuple[IntelItem, ...]
+    ) -> ShowSegment:
         path = resolve_audio_path(speech.audio_path, data_dir=self.data_dir)
         self.scheduler.remember(path, speech.duration_sec, bulletin)
         return ShowSegment(
@@ -289,7 +312,7 @@ class Station:
             title = clean_text(req.lyrics_theme or req.mood, 100)
             # The worker reads CUSTOM from req.lyrics_text; never send it to the LLM.
         voice = await self._speak(dj, clean_text(intro, 300), dj.default_style_caption, None)
-        track = await self._track(req, caption, title, lyrics)
+        track = await self._track(req, caption, title, lyrics, is_request=True)
         voice.bgm_path = track.audio_path
         return voice, track
 
@@ -393,7 +416,7 @@ class Station:
         try:
             if corner:
                 # The scheduler can air a completed corner at a later track boundary.
-                async with asyncio.timeout(90.0):
+                async with asyncio.timeout(120.0):
                     self._live()
                     enriched = await self.runtime.intel.fetch_article_bodies(corner)
                     self._live()
@@ -410,9 +433,9 @@ class Station:
                 # Only an explicit one-part target may air a single generated clip.
                 if (
                     planned
-                    and min(2, target_parts) <= len(planned.parts) <= 4
+                    and min(2, target_parts) <= len(planned.parts) <= 6
                     and (area is None or target_parts != 1 or len(planned.parts) == 1)
-                    and all(50 <= len(part) <= 280 for part in planned.parts)
+                    and all(50 <= len(part) <= 380 for part in planned.parts)
                 ):
                     bulletin = planned
             elif short and remaining is not None and remaining - margin >= 5:
@@ -432,10 +455,10 @@ class Station:
                 bed = resolve_audio_path(bed, data_dir=self.data_dir)
             except ValueError:
                 bed = None
-        segments = [
-            await self._speak(dj, text, dj.news_style_caption, bed, bulletin=bulletin.items)
-            for text in bulletin.parts or (bulletin.text,)
-        ]
+        segments = await self._speak_many(
+            dj, bulletin.parts or (bulletin.text,), dj.news_style_caption, bed,
+            bulletin=bulletin.items,
+        )
         for segment in segments[:-1]:
             self.scheduler.defer_ack(segment)
         return segments[0] if len(segments) == 1 else segments

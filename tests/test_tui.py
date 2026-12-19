@@ -188,6 +188,11 @@ async def test_settings_intel_corner(controller, tmp_path):
         assert saved.corner_max_weather == 0
         assert saved.corner_max_news == 6
         assert saved.corner_target_parts == 2
+        await pilot.press("down", "enter", "enter")
+        saved = load_app_config(path).discord
+        assert saved == controller.config.discord
+        assert saved.fallback_track_order == "random" and saved.fallback_exclude_requests
+        assert "ランダム（リクエスト除く）" in dict(app.screen.options())["fallback"]
 
 
 async def test_launcher_navigation(controller, tmp_path):
@@ -220,7 +225,7 @@ async def test_tts_toggle_persists(controller, tmp_path):
     app = RadioApp(controller, config_path=path, live=True)
     async with app.run_test() as pilot:
         await pilot.press("c", "end", "up")
-        assert app.screen.options()[12][0] == "tts"
+        assert app.screen.options()[13][0] == "tts"
         assert "Turbo (高速)" in dict(app.screen.options())["tts"]
         await pilot.press("enter")
         assert load_app_config(path).tts.prefer_full

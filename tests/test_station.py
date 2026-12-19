@@ -137,6 +137,7 @@ async def test_request_lyrics_and_intro(rig, mode, caption, lyrics):
     assert intro.kind == "announcement" and intro.bgm_path == song.audio_path
     assert song.kind == "track" and song.title == "夜空"
     meta = load_track_catalog(rig.station.data_dir)[song.audio_path.name]
+    assert meta.is_request
     assert (meta.title, meta.theme, meta.mood) == ("夜空", "夜空", "ジャズ")
     assert (meta.lyrics_mode, meta.duration_sec, meta.engine) == (mode, 42, "ace")
     assert rig.songs == [(caption, 42, lyrics)]
@@ -186,6 +187,8 @@ async def test_live_batch_then_music_only_and_mail(rig):
         "announcement",
         "track",
     ]
+    catalog = load_track_catalog(rig.station.data_dir)
+    assert len(catalog) == 4 and not any(meta.is_request for meta in catalog.values())
     assert ready[1].bgm_path == ready[2].audio_path
     assert ready[4].bgm_path == ready[5].audio_path
     assert rig.events == ["llm"] + ["music"] * 4 + ["ref", "tts", "tts"]
@@ -502,7 +505,7 @@ async def test_live_corner_limits_and_budget(rig, monkeypatch, remaining, cities
     timeout = Mock(wraps=asyncio.timeout)
     monkeypatch.setattr(asyncio, "timeout", timeout)
     await rig.station._news()
-    timeout.assert_any_call(90.0)
+    timeout.assert_any_call(120.0)
     enrich.assert_awaited_once_with(expected)
     generate.assert_awaited_once_with(DJ, list(expected), target_parts=2, now=ANY)
     assert tuple(job.text for job in rig.speech) == parts
@@ -518,7 +521,10 @@ async def test_disabled_corner_items_do_not_return_in_fallback(rig):
     assert not rig.speech
 
 
-async def test_corner_enriches_and_acks_only_after_last_part(rig, monkeypatch, tmp_path):
+@pytest.mark.parametrize("count", [5, 6])
+async def test_corner_enriches_and_acks_only_after_last_part(rig, monkeypatch, tmp_path, count):
+    many = AsyncMock(wraps=rig.runtime.tts.synthesize_many)
+    monkeypatch.setattr(rig.runtime.tts, "synthesize_many", many)
     from discord_local_fm.core.bulletin import Bulletin
 
     rig.radio.config.intel.enabled = True
@@ -527,9 +533,9 @@ async def test_corner_enriches_and_acks_only_after_last_part(rig, monkeypatch, t
     intel.fetch.return_value = [item]
     full = item.model_copy(update={"summary": "新しい技術の詳しい解説。" * 30})
     monkeypatch.setattr(intel, "fetch_article_bodies", AsyncMock(return_value=[full]))
-    parts = ("あ" * 280, "新しい技術についてお伝えします。" * 10, "い" * 50)
+    parts = ("あ" * 380,) + ("新しい技術についてお伝えします。" * 10,) * (count - 2) + ("い" * 50,)
     corner = Bulletin(" ".join(parts), (full,), parts)
-    long_parts = ("あ" * 281, parts[1])
+    long_parts = ("あ" * 381, parts[1])
     oversized = Bulletin(" ".join(long_parts), (full,), long_parts)
     generate = AsyncMock(side_effect=[corner, RuntimeError("offline"), oversized])
     monkeypatch.setattr(rig.runtime.llm, "generate_news_corner", generate)
@@ -538,8 +544,9 @@ async def test_corner_enriches_and_acks_only_after_last_part(rig, monkeypatch, t
     rig.queue.request_news()
     await rig.queue.prefetch()
     intel.fetch_article_bodies.assert_awaited_once_with((item,))
-    generate.assert_awaited_once_with(DJ, [full], target_parts=3, now=ANY)
-    assert rig.events == ["llm", "ref", "tts", "tts", "tts"]
+    generate.assert_awaited_once_with(DJ, [full], target_parts=5, now=ANY)
+    many.assert_awaited_once()
+    assert rig.events == ["llm", "ref"] + ["tts"] * count
     assert tuple(job.text for job in rig.speech) == parts
     for _ in parts:
         segment = await rig.queue.next_segment()
@@ -573,7 +580,7 @@ async def test_weather_request(rig, monkeypatch, category):
     intel.fetch.return_value = [tech, local.model_copy(update={"title": "東京"})]
     monkeypatch.setattr(intel, "fetch_weather_area", AsyncMock(return_value=local))
     expected = [local, tech] if category == "tech" else [local]
-    parts = ("静岡の天気をお伝えします。" * 5,) * (3 if category == "tech" else 1)
+    parts = ("静岡の天気をお伝えします。" * 5,) * (5 if category == "tech" else 1)
     generate = AsyncMock(return_value=Bulletin(" ".join(parts), tuple(expected), parts))
     monkeypatch.setattr(rig.runtime.llm, "generate_news_corner", generate)
     assert rig.radio.trigger_news(category, area="静岡")
