@@ -75,6 +75,7 @@ reasoning_loop_recovery = "wrap"
 # model_path = "models/llm/model.gguf"  # 同梱/個別起動のエンジンに渡すローカルモデル
 
 [tts]
+sentence_pause_sec = 0.35  # 文と文の間に挿入する無音の長さ（0～2秒）
 # irodori_infer_py = "irodori/infer.py"  # 推論スクリプト
 # irodori_python = "irodori/.venv/Scripts/python.exe"  # 専用Python
 full_checkpoint = "Aratako/Irodori-TTS-v5-Small"

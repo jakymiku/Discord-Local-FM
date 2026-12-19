@@ -103,6 +103,7 @@ class LlmConfig(BaseModel):
 
 
 class TtsConfig(BaseModel):
+    sentence_pause_sec: float = Field(default=0.35, ge=0.0, le=2.0)
     irodori_infer_py: Path | None = None
     irodori_python: Path | None = None
     full_checkpoint: str = "Aratako/Irodori-TTS-v5-Small"

@@ -1,18 +1,27 @@
 """No Irodori installation, network, model, GPU or real-time sleeps required."""
 
 import asyncio
+import json
 import math
 import struct
+import sys
 import wave
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from discord_local_fm.config import AppConfig
-from discord_local_fm.core import tts_engine
+from discord_local_fm.core import _irodori_batch, tts_engine
 from discord_local_fm.core.gpu_arbiter import GameModeError, GpuArbiter
 from discord_local_fm.core.models import DJPersona, GpuSlot, RadioMode, RadioState
-from discord_local_fm.core.tts_engine import TtsEngine, TtsJob
+from discord_local_fm.core.tts_engine import (
+    TtsEngine,
+    TtsJob,
+    normalize_tts_readings,
+    split_tts_sentences,
+)
 
 TEXT = "[calm]こんばんは。[brief pause]今夜の一曲をどうぞ。"
 
@@ -21,6 +30,158 @@ def write_wav(path: Path, seconds: int = 10) -> None:
     with wave.open(str(path), "wb") as file:
         file.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
         file.writeframes(bytes(seconds * 16000))
+
+
+def test_readings_protect_annotations():
+    tags = "[warm, gentle][12月20日 50%]<1月1日 2％>"
+    assert normalize_tts_readings(tags + "12月20日と1月1日、7.7%増、10 ％") == (
+        tags + "12月はつかと1月ついたち、7.7パーセント増、10パーセント"
+    )
+    assert normalize_tts_readings("20日間、2月21日") == "20日間、2月21日"
+
+
+def test_sentences_keep_quotes_and_tags():
+    assert split_tts_sentences(
+        "[warm, gentle]\r\n「はい！？」「えっ？」[Pause]\n"
+        "[calm, measured narration]『次です。』[soft INHALATION]続き!?"
+        '（本当！）(Yes!)“OK?” "Hi!"\n最後[pause]'
+    ) == [
+        "[warm, gentle]「はい！？」", "「えっ？」", "[calm, measured narration]『次です。』",
+        "続き!?", "（本当！）", "(Yes!)", "“OK?”", '"Hi!"', "最後",
+    ]
+    assert split_tts_sentences("[warm, gentle]\n[pause]\n<voice?>\n話す。\n[end]") == [
+        "[warm, gentle]<voice?>話す。"
+    ]
+    assert split_tts_sentences("[pause]\n[bright, friendly]") == []
+
+
+def test_recursive_comma_split_counts_only_speech():
+    tag = "[warm, gentle]"
+    a, b, c = "あ" * 50 + "、", "い" * 45 + "，", "う" * 50 + "。"
+    assert split_tts_sentences(tag + a + b + c) == [tag + a, b, c]
+    assert split_tts_sentences(tag + a + "い" * 29) == [tag + a + "い" * 29]
+    assert split_tts_sentences("あ" * 90) == ["あ" * 90]
+
+
+def test_news_wave_duration_limit(tmp_path):
+    path = tmp_path / "news.wav"
+    for seconds in (75, 120):
+        write_wav(path, seconds)
+        assert tts_engine._wav_duration(path) == seconds
+    write_wav(path, 121)
+    with pytest.raises(ValueError, match="120 seconds"):
+        tts_engine._wav_info(path)
+
+
+@pytest.mark.parametrize("variant", ["turbo", "full", "failure", "seconds", "candidates"])
+async def test_batch_dispatch(tmp_path, monkeypatch, variant):
+    script = tmp_path / "infer.py"
+    script.write_bytes(b"# test only")
+    package = tmp_path / "irodori_tts"
+    package.mkdir()
+    (package / "inference_runtime.py").touch()
+    python = tmp_path / "python.exe"
+    python.write_bytes(b"mock")
+    python.chmod(0o755)
+    monkeypatch.setenv("IRODORI_INFER_PY", str(script))
+    monkeypatch.setenv("IRODORI_PYTHON", str(python))
+    payload = tmp_path / "irodori_job.json"
+    checkpoint = tmp_path / "model.safetensors"
+    checkpoint.write_bytes(b"model")
+    turbo = variant == "turbo"
+    job = TtsJob(
+        "[warm, gentle]12月20日。[pause]7.7%増！",
+        style_caption="明るく", checkpoint="test/model", output_path=tmp_path / "talk.wav",
+        checkpoint_path=checkpoint if turbo else None,
+        ref_wav=tmp_path / "ref.wav" if turbo else None,
+        voice_caption=None if turbo else "低い声",
+        sentence_pause_sec=0.42,
+        seconds=5 if variant == "seconds" else None,
+        num_candidates=3 if variant == "candidates" else 1,
+    )
+    calls = []
+
+    async def capture(args, *, timeout, cwd, env):
+        calls.append(args)
+        assert timeout == 300 and cwd == tmp_path and env["HF_HUB_OFFLINE"] == "1"
+        if variant in ("seconds", "candidates"):
+            assert args[:3] == [str(python), "-E", str(script)]
+            assert f"--text={job.text}" in args and not payload.exists()
+            return
+        worker = Path(tts_engine.__file__).with_name("_irodori_batch.py")
+        assert args == [str(python), "-E", str(worker), f"--job={payload}"]
+        assert json.loads(payload.read_text(encoding="utf-8")) == {
+            "irodori_dir": str(tmp_path),
+            "checkpoint_path": str(checkpoint) if turbo else None,
+            "hf_checkpoint": None if turbo else "test/model",
+            "sentences": ["[warm, gentle]12月はつか。", "7.7パーセント増！"],
+            "output_wav": str(job.output_path), "style_caption": job.style_caption,
+            "ref_wav": str(job.ref_wav) if turbo else None, "voice_caption": job.voice_caption,
+            "mode": job.mode, "num_steps": 4 if turbo else None, "cfg_scale_speaker": None,
+            "pause_sec": 0.42, "peak_limit": 0.89125,
+        }
+        if variant == "failure":
+            raise RuntimeError("failed")
+
+    monkeypatch.setattr(tts_engine, "run_process", capture)
+    if variant == "failure":
+        with pytest.raises(RuntimeError):
+            await tts_engine._run_irodori(job)
+    else:
+        await tts_engine._run_irodori(job)
+    assert len(calls) == 1 and not payload.exists()
+
+
+class FakeAudio(list):
+    shape = (1, 2)
+
+    def new_zeros(self, shape):
+        assert shape[0] == 1
+        return FakeAudio([0.0] * shape[1])
+
+    def abs(self):
+        return FakeAudio(map(abs, self))
+
+    def max(self):
+        return SimpleNamespace(item=lambda: max(self))
+
+    def mul_(self, scale):
+        self[:] = [x * scale for x in self]
+
+
+def test_join_pcm_chunks(monkeypatch):
+    def cat(parts, dim):
+        assert dim == -1
+        return FakeAudio(x for part in parts for x in part)
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cat=cat))
+    chunks = [FakeAudio([0.5, -2]), FakeAudio([1, -0.5])]
+    joined = _irodori_batch.join_pcm_chunks(chunks, 100, 0.35)
+    assert joined == pytest.approx([0.89125 / 4, -0.89125] + [0] * 35 + [0.89125 / 2, -0.89125 / 4])
+    assert _irodori_batch.join_pcm_chunks([FakeAudio([0.1, -0.2])], 100, 0.35) == [0.1, -0.2]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_worker_reuses_and_unloads_runtime(monkeypatch, fail):
+    api = Mock()
+    runtime = api.InferenceRuntime.from_key.return_value
+    runtime.synthesize.return_value.sample_rate = 48000
+    monkeypatch.setitem(sys.modules, "irodori_tts.inference_runtime", api)
+    monkeypatch.setattr(_irodori_batch, "join_pcm_chunks", Mock())
+    job = dict(checkpoint_path="model", sentences=["一。", "二。"], ref_wav="ref.wav",
+               num_steps=4, output_wav="out.wav", pause_sec=0.35, peak_limit=0.89125)
+    if fail:
+        runtime.synthesize.side_effect = RuntimeError("failed")
+        with pytest.raises(RuntimeError):
+            _irodori_batch.render(job)
+        api.save_wav.assert_not_called()
+    else:
+        _irodori_batch.render(job)
+        assert runtime.synthesize.call_count == 2
+        assert [c.kwargs["text"] for c in api.SamplingRequest.call_args_list] == job["sentences"]
+        api.save_wav.assert_called_once()
+    api.InferenceRuntime.from_key.assert_called_once()
+    runtime.unload.assert_called_once()
 
 
 @pytest.fixture

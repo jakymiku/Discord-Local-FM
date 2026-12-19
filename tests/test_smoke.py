@@ -71,7 +71,7 @@ def rig(tmp_path, monkeypatch):
         fallback=False,
         bad=None,
         seconds=30,
-        text="[pause]こんにちは。これは非公開の台本です。",
+        text="[warm, gentle]こんにちは。これは非公開の台本です。",
     )
 
     async def llm_slot(self, operation):
@@ -114,7 +114,7 @@ def rig(tmp_path, monkeypatch):
             assert job.style_caption is None and job.voice_caption == DJ.voice_caption
             state.seen.append("ref")
         else:
-            assert job.text == "[pause]こんにちは。" and job.style_caption == "やさしく"
+            assert job.text == "[warm, gentle]こんにちは。" and job.style_caption == "やさしく"
             state.ref_wav = job.ref_wav
             state.seen.append("tts")
         assert job.checkpoint_path == cfg.tts.full_checkpoint_path

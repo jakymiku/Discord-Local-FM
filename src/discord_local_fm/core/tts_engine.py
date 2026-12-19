@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -27,6 +28,68 @@ _REFERENCE_TEXT = (
 )
 
 
+_TAG = re.compile(r"\[[^\]]*\]|<[^>]*>")
+_SPOKEN = re.compile(r'[^\s。！？!?」』）)”"、，]')
+_DAY_READINGS = {
+    "1": "ついたち", "2": "ふつか", "3": "みっか", "4": "よっか", "5": "いつか",
+    "6": "むいか", "7": "なのか", "8": "ようか", "9": "ここのか", "10": "とおか",
+    "14": "じゅうよっか", "20": "はつか", "24": "にじゅうよっか",
+}
+
+
+def normalize_tts_readings(text: str) -> str:
+    """Expand readings only in the spoken spans between annotations."""
+    parts = re.split(f"({_TAG.pattern})", text)
+    for i in range(0, len(parts), 2):
+        spoken = re.sub(r"(\d+(?:\.\d+)?)\s*[%％]", r"\1パーセント", parts[i])
+        parts[i] = re.sub(
+            r"(?<=月)([0-9]{1,2})日",
+            lambda m: _DAY_READINGS.get(m[1].lstrip("0"), m[0]),
+            spoken,
+        )
+    return "".join(parts)
+
+
+def _split_long_sentence(sentence: str, max_chars: int) -> list[str]:
+    # Keep original offsets while measuring only spoken characters.
+    spoken = _TAG.sub("", sentence)
+    if len(spoken) <= max_chars:
+        return [sentence]
+    cuts = []
+    skipped = 0
+    for token in re.finditer(_TAG.pattern + "|[、，]", sentence):
+        if token[0] in "、，":
+            cuts.append((token.end() - skipped, token.end()))
+        else:
+            skipped += len(token[0])
+    for index, cut in sorted(cuts, key=lambda pair: abs(pair[0] - len(spoken) / 2)):
+        if _SPOKEN.search(spoken[:index]) and _SPOKEN.search(spoken[index:]):
+            left = _split_long_sentence(sentence[:cut].rstrip(), max_chars)
+            right = _split_long_sentence(sentence[cut:].lstrip(), max_chars)
+            return left + right
+    return [sentence]
+
+
+def split_tts_sentences(text: str, *, max_chars: int = 80) -> list[str]:
+    """Keep annotations intact and carry standalone tags across line breaks."""
+    text = re.sub(r"\[(?:soft inhalation|pause)\]", "", text, flags=re.I)
+    boundaries = re.compile(_TAG.pattern + r'|[。！？!?]+[」』）)”"]*|\r?\n|\Z')
+    sentences = []
+    pending = ""
+    start = 0
+    for match in boundaries.finditer(text):
+        if _TAG.fullmatch(match[0]):
+            continue
+        part = pending + text[start:match.end()].strip()
+        start = match.end()
+        if not _SPOKEN.search(_TAG.sub("", part)):
+            pending = "".join(_TAG.findall(part))
+            continue
+        sentences.extend(_split_long_sentence(part, max_chars))
+        pending = ""
+    return sentences
+
+
 @dataclass(frozen=True, init=False)
 class TtsJob:
     """The runner writes one WAV or numbered candidates and releases its model."""
@@ -42,6 +105,7 @@ class TtsJob:
     mode: TtsMode = "full"
     num_candidates: int = 1
     cfg_scale_speaker: float | None = None
+    sentence_pause_sec: float = 0.35
 
     def __init__(
         self,
@@ -57,6 +121,7 @@ class TtsJob:
         mode: TtsMode | None = None,
         num_candidates: int = 1,
         cfg_scale_speaker: float | None = None,
+        sentence_pause_sec: float = 0.35,
     ) -> None:
         # Keep the original positional arguments and implicit turbo for legacy runners.
         if checkpoint is None or output_path is None:
@@ -74,6 +139,7 @@ class TtsJob:
         object.__setattr__(self, "mode", mode)
         object.__setattr__(self, "num_candidates", num_candidates)
         object.__setattr__(self, "cfg_scale_speaker", cfg_scale_speaker)
+        object.__setattr__(self, "sentence_pause_sec", sentence_pause_sec)
 
 
 @dataclass(frozen=True)
@@ -96,11 +162,49 @@ async def _run_irodori(job: TtsJob) -> None:
             "Verify IRODORI_INFER_PY and IRODORI_PYTHON with --check-engines"
         ) from exc
     if job.checkpoint_path is not None:
-        model_arg = f"--checkpoint={check_model_reference(job.checkpoint_path)}"
+        checkpoint = str(check_model_reference(job.checkpoint_path))
+        model_arg = f"--checkpoint={checkpoint}"
     elif re.fullmatch(r"[\w-]+/[\w-][\w.-]*", job.checkpoint, re.ASCII):
+        checkpoint = None
         model_arg = f"--hf-checkpoint={job.checkpoint}"
     else:
         raise ValueError("Expected a local checkpoint file or a cached Hugging Face ID")
+
+    env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    if (
+        job.num_candidates == 1
+        and job.seconds is None
+        and (script.parent / "irodori_tts" / "inference_runtime.py").is_file()
+    ):
+        sentences = split_tts_sentences(normalize_tts_readings(job.text))
+        if not sentences:
+            raise ValueError("Expected spoken sentences")
+        payload = {
+            "irodori_dir": str(script.parent.absolute()),
+            "checkpoint_path": checkpoint,
+            "hf_checkpoint": job.checkpoint if checkpoint is None else None,
+            "sentences": sentences,
+            "output_wav": str(job.output_path.absolute()),
+            "style_caption": job.style_caption,
+            "ref_wav": str(job.ref_wav.absolute()) if job.ref_wav else None,
+            "voice_caption": job.voice_caption if not job.ref_wav else None,
+            "mode": job.mode,
+            "num_steps": 4 if job.mode == "turbo" else None,
+            "cfg_scale_speaker": job.cfg_scale_speaker,
+            "pause_sec": job.sentence_pause_sec,
+            "peak_limit": 0.89125,
+        }
+        path = job.output_path.absolute().parent / "irodori_job.json"
+        worker = Path(__file__).with_name("_irodori_batch.py")
+        args = [str(python), "-E", str(worker), f"--job={path}"]
+        stream = path.open("x", encoding="utf-8")
+        try:
+            with stream:
+                json.dump(payload, stream, ensure_ascii=False)
+            await run_process(args, timeout=300, cwd=script.parent, env=env)
+        finally:
+            path.unlink(missing_ok=True)
+        return
 
     # Use --key=value for all external text so leading dashes cannot become CLI flags.
     args = [
@@ -125,7 +229,6 @@ async def _run_irodori(job: TtsJob) -> None:
         args.append(f"--num-candidates={job.num_candidates}")
     if job.seconds:
         args.append(f"--seconds={job.seconds}")
-    env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
     try:
         await run_process(args, timeout=300, cwd=script.parent, env=env)
     except RuntimeError as exc:
@@ -175,12 +278,12 @@ def _wav_info(path: Path) -> _WavInfo:
                     and block == channels * (bits // 8)
                     and speed == rate * block
                     and length % block == 0
-                    and length <= speed * 60
+                    and length <= speed * 120
                 ):
                     return _WavInfo(start, length // block, rate, block, bits // 8, code == 3)
                 break
             stream.seek(start + length + (length % 2))
-    raise ValueError("Expected a nonempty PCM or float speech WAV of up to 60 seconds")
+    raise ValueError("Expected a nonempty PCM or float speech WAV of up to 120 seconds")
 
 
 def _wav_duration(path: Path) -> float:
@@ -391,6 +494,7 @@ class TtsEngine:
                     voice_caption=dj.voice_caption,
                     seconds=None,
                     num_candidates=self.config.tts.ref_num_candidates,
+                    sentence_pause_sec=self.config.tts.sentence_pause_sec,
                 )
             )
         return path
@@ -423,7 +527,7 @@ class TtsEngine:
             or output_path.resolve().is_relative_to(self.refs_dir.resolve())
         ):
             raise ValueError("Output must be a WAV outside the reference cache")
-        spoken = re.sub(r"\[[^\]]*\]|<[^>]*>", "", text).strip()
+        spoken = _TAG.sub("", text).strip()
         if not spoken:
             raise ValueError("Expected speech in addition to inline tags")
         if duration_sec is None:
@@ -466,6 +570,7 @@ class TtsEngine:
                         tts.full_cfg_scale_speaker if mode == "full" and ref else None
                     ),
                     ref_wav=ref,
+                    sentence_pause_sec=tts.sentence_pause_sec,
                 )
             )
             self.arbiter.state.last_tts_mode = result.mode

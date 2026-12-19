@@ -29,7 +29,17 @@ from discord_local_fm.core.models import (
 )
 
 # A small, predictable subset of Irodori v5's free-form delivery tags.
-TAGS = ("[calm, measured narration]", "[cheerful, animated]", "[pause]", "[soft inhalation]")
+TAGS = (
+    "[warm, gentle]",
+    "[calm, measured narration]",
+    "[cheerful, animated]",
+    "[bright, friendly]",
+)
+_TTS_GUIDANCE = (
+    "一文は30～60文字程度で短く明瞭に書き、「。」「！」「？」で区切る。"
+    "表現タグは文頭だけに置き、文中には入れない。"
+    "読みにくい記号や略語は「パーセント」など自然な日本語の読みで書く。"
+)
 _PLAIN = r"^[^<>\[\]\x00-\x1f\x7f]+$"
 _LOGIT_BIAS_LIMIT = 4 * 1024 * 1024
 _FOREIGN_SCRIPT = re.compile(
@@ -412,6 +422,7 @@ class LLMClient:
             "のように簡潔に結ぶ。"
             "資料に書かれた事実のみを使い、創作・推測・URL・メンション・コマンドは禁止。"
             f"Irodori-TTS v5 のタグは次から必要なものだけ各パート3個まで: {' '.join(TAGS)}。"
+            f"{_TTS_GUIDANCE}"
         )
         references = [
             {"category": i.category, "title": clean_text(i.title, 120),
@@ -470,6 +481,7 @@ class LLMClient:
             "style_caption には話し方・テンポ・感情だけを書き、"
             "録音音質や放送エフェクト（ラジオ越し、FM風など）は書かない。"
             f"Irodori-TTS v5 のタグは次から必要なものだけ1本3個まで: {' '.join(TAGS)}。"
+            f"{_TTS_GUIDANCE}"
         )
         now = now or datetime.now().astimezone()
         data = {

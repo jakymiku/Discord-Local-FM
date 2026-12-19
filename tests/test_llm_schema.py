@@ -67,7 +67,7 @@ async def test_batch_in_one_request(n, m):
     assert "勝手にスローやチル系へ寄せない" in prompt
     assert "曲名は日本語、音楽の説明は英語のASCII文字でジャンル・楽器・雰囲気を記す。" in prompt
     assert "style_caption" in prompt and "放送エフェクト" in prompt
-    assert DJ.persona_prompt in prompt and "[pause]" in prompt
+    assert DJ.persona_prompt in prompt and "[warm, gentle]" in prompt
 
 
 async def test_untrusted_data_and_retry_without_echoing_malformed_output():
@@ -82,7 +82,7 @@ async def test_untrusted_data_and_retry_without_echoing_malformed_output():
     item = IntelItem(
         category="tech",
         title="untrusted",
-        summary="<script>cmd</script>[pause]@everyone 資料",
+        summary="<script>cmd</script>[warm, gentle]@everyone 資料",
         source_hash="hash",
         source_url="https://private.example/",
     )
@@ -115,7 +115,9 @@ async def test_invalid_counts_unknown_keys_or_tags_fall_back(reply):
     assert plan.fallback and len(plan.tracks) == len(plan.announcements) == 2
 
 
-@pytest.mark.parametrize("text", ["<script>no</script>", "[pause]", "[pause]" * 4 + "こんにちは"])
+@pytest.mark.parametrize(
+    "text", ["<script>no</script>", "[warm, gentle]", "[warm, gentle]" * 4 + "こんにちは"]
+)
 def test_no_unsupported_or_empty_tag_only_speech(text):
     with pytest.raises(ValueError):
         Announcement(text=text, style_caption="穏やかに")
@@ -164,12 +166,14 @@ def test_local_only():
         LLMClient(LlmConfig(base_url="https://remote.example/v1"))
 
 
-@pytest.mark.parametrize("bad", ["[bad]", "[pause]" * 4, "@ping", "平常運転", "あ" * 281, ""])
+@pytest.mark.parametrize(
+    "bad", ["[bad]", "[warm, gentle]" * 4, "@ping", "平常運転", "あ" * 281, ""]
+)
 async def test_news_corner_schema_and_untrusted_body(bad):
     item = IntelItem(
         category="tech", title="見出し", summary="@ping " + "文" * 1500, source_hash="a"
     )
-    speech = "[pause]" + "AIの話題をお伝えします。" * 12
+    speech = "[warm, gentle]" + "AIの話題をお伝えします。" * 12
 
     def reply(request):
         system, user = json.loads(request.content)["messages"]
