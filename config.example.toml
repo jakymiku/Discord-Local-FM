@@ -90,6 +90,7 @@ corner_target_parts = 3 # コーナーの分割数の目安（1〜4、通常は3
 corner_max_weather = 5 # 天気の地点数（0〜5、0で省略。既定は東京・大阪・名古屋・札幌・福岡）
 corner_max_news = 4 # ニュース件数（0〜6、0で省略）
 rustxng_url = "http://127.0.0.1:29483"
+# rustxng_bin = "engines/rustxng/rustxng.exe" # 自動セットアップで導入可（AGPL-3.0-or-later）
 lightpanda_enabled = false # 必要な場合だけ、信頼済み実行ファイルの絶対パスを指定
 lightpanda_bin = "lightpanda"
 weather_scope = "major_cities"  # 東京・大阪・名古屋・札幌・福岡、全国は "national"

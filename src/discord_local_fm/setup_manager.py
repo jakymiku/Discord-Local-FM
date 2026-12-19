@@ -171,6 +171,7 @@ class SetupPlan(BaseModel):
     llm: LlmRecommendation
     tuning: MusicTuning
     enable_intel: bool = False
+    install_rustxng: bool = False
     guild_id: int | None = None
     guild_name: str | None = None
     admin_user_id: int | None = None
@@ -355,6 +356,14 @@ COMPONENTS = {
         github="ggml-org/llama.cpp",
         asset=r"llama-.*-bin-win-(?:cuda-.*|cpu)-x64\.zip",
     ),
+    "rustxng": ComponentSpec(
+        field="intel.rustxng_bin",
+        executable="rustxng.exe",
+        folder="rustxng",
+        github="RustXNG/RustXNG",
+        asset=r"rustxng-.*-x86_64-pc-windows-msvc\.exe",
+        optional=True,
+    ),
 }
 
 
@@ -362,6 +371,8 @@ def _components(plan):
     specs = COMPONENTS.copy()
     if not plan.use_yue2:
         specs.pop("yue2")
+    if not plan.install_rustxng:
+        specs.pop("rustxng")
     llm = plan.llm
     engine = specs["llm"]
     if llm.backend == "polystrata":
@@ -668,13 +679,23 @@ class SetupManager:
                     urls[cid] = f"https://github.com/{spec.github}/archive/{release['sha']}.zip"
                 else:
                     versions.append(release["tag_name"])
-                    for asset in release.get("assets", []):
+                    matched_name = ""
+                    assets = release.get("assets", [])
+                    for asset in assets:
                         if re.fullmatch(spec.asset, asset["name"], re.I) and not re.search(
                             "arm64|volta", asset["name"], re.I
                         ):
                             urls[cid] = asset["browser_download_url"]
+                            matched_name = asset["name"]
                             if "cuda" in asset["name"].lower():
                                 break
+                    if cid == "rustxng" and matched_name:
+                        by_name = {a["name"]: a["browser_download_url"] for a in assets}
+                        if sha_url := by_name.get(f"{matched_name}.sha256"):
+                            urls["sha256"] = sha_url
+                        for extra_key, extra_name in (("license", "LICENSE"), ("notice", "NOTICE")):
+                            if extra_url := by_name.get(extra_name):
+                                urls[extra_key] = extra_url
             revisions = {}
             for key, (repo, name) in spec.models.items():
                 if repo not in revisions:
@@ -735,6 +756,8 @@ class SetupManager:
         self.plan = choice
         if cid == "yue2" and not choice.use_yue2:
             return ComponentInstallResult(component_id=cid, skipped=True)
+        if cid == "rustxng" and not choice.install_rustxng:
+            return ComponentInstallResult(component_id=cid, skipped=True)
         spec = _components(choice)[cid]
         found = self.detect_existing(self.config)
         paths = self.existing_paths(cid, found)
@@ -763,37 +786,69 @@ class SetupManager:
                 bundles = {}
                 if managed or cid not in found:
                     if cid not in urls:
-                        raise ValueError("Windows ZIP unavailable")
-                    archive = staging / "release.zip"
-                    if cid == "irodori_tts" and self.transport is None:
-                        await asyncio.to_thread(
-                            _source_archive, spec.github, version.split("+")[0], archive
+                        msg = (
+                            "Windows binary unavailable"
+                            if cid == "rustxng"
+                            else "Windows ZIP unavailable"
                         )
-                        with archive.open("rb") as data:
-                            sha = hashlib.file_digest(data, "sha256").hexdigest()
-                    else:
-                        sha = await self.download_file(urls[cid], archive, progress=progress)
-                    extracted = staging / "bundle"
-                    safe_extract_zip(archive, extracted)
-                    exe = next((p for p in extracted.rglob(spec.executable) if _exists(p)), None)
-                    if not exe:
-                        raise ValueError("missing executable")
-                    dest = exe.parent
-                    if cid == "ffmpeg":
-                        dest = staging / "ffmpeg"
+                        raise ValueError(msg)
+                    if cid == "rustxng":
+                        if "sha256" not in urls:
+                            raise ValueError("missing checksum")
+                        dest = staging / "rustxng"
                         dest.mkdir()
-                        exe.rename(dest / exe.name)
-                    if spec.folder == "polystrata":
-                        if dest.name == "engine":
-                            dest = dest.parent
-                        else:
-                            dest.rename(staging / "engine")
-                            dest = staging / "polystrata"
-                            dest.mkdir()
-                            (staging / "engine").rename(dest / "engine")
-                        paths[spec.field] = dest
+                        exe_path = dest / spec.executable
+                        sha = await self.download_file(urls[cid], exe_path, progress=progress)
+                        sidecar = dest / f"{spec.executable}.sha256"
+                        await self.download_file(urls["sha256"], sidecar)
+                        parts = sidecar.read_text(encoding="utf-8").strip().split()
+                        expected = parts[0] if parts else ""
+                        if (
+                            not re.fullmatch(r"[0-9a-fA-F]{64}", expected)
+                            or sha.lower() != expected.lower()
+                        ):
+                            raise ValueError("SHA-256 mismatch")
+                        sidecar.unlink(missing_ok=True)
+                        for extra_key, extra_name in (
+                            ("license", "LICENSE"),
+                            ("notice", "NOTICE"),
+                        ):
+                            if extra_key in urls:
+                                await self.download_file(urls[extra_key], dest / extra_name)
+                        paths[spec.field] = exe_path
                     else:
-                        paths[spec.field] = dest / spec.executable
+                        archive = staging / "release.zip"
+                        if cid == "irodori_tts" and self.transport is None:
+                            await asyncio.to_thread(
+                                _source_archive, spec.github, version.split("+")[0], archive
+                            )
+                            with archive.open("rb") as data:
+                                sha = hashlib.file_digest(data, "sha256").hexdigest()
+                        else:
+                            sha = await self.download_file(urls[cid], archive, progress=progress)
+                        extracted = staging / "bundle"
+                        safe_extract_zip(archive, extracted)
+                        exe = next(
+                            (p for p in extracted.rglob(spec.executable) if _exists(p)), None
+                        )
+                        if not exe:
+                            raise ValueError("missing executable")
+                        dest = exe.parent
+                        if cid == "ffmpeg":
+                            dest = staging / "ffmpeg"
+                            dest.mkdir()
+                            exe.rename(dest / exe.name)
+                        if spec.folder == "polystrata":
+                            if dest.name == "engine":
+                                dest = dest.parent
+                            else:
+                                dest.rename(staging / "engine")
+                                dest = staging / "polystrata"
+                                dest.mkdir()
+                                (staging / "engine").rename(dest / "engine")
+                            paths[spec.field] = dest
+                        else:
+                            paths[spec.field] = dest / spec.executable
                     bundles[dest] = self.root / "engines" / spec.folder
                 models = staging / "models"
                 for key, (repo, name) in spec.models.items():
@@ -836,6 +891,7 @@ def current_plan(cfg: AppConfig) -> SetupPlan:
     plan = recommend_profile(probe_hardware(), cfg.discord.default_track_duration)
     plan.use_yue2 = cfg.gpu.yue2_enabled
     plan.enable_intel = cfg.intel.enabled
+    plan.install_rustxng = cfg.intel.rustxng_bin is not None
     if cfg.llm.backend == "polystrata":
         plan.llm = _moe(cfg.llm.ram_experts_mib * 4)
     else:

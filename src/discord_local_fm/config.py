@@ -121,6 +121,7 @@ class IntelConfig(BaseModel):
     corner_max_weather: int = Field(default=5, ge=0, le=5)
     corner_max_news: int = Field(default=4, ge=0, le=6)
     rustxng_url: str = "http://127.0.0.1:29483"
+    rustxng_bin: Path | None = None
     lightpanda_bin: str = "lightpanda"
     lightpanda_enabled: bool = False
     weather_scope: Literal["major_cities", "national"] = "major_cities"
@@ -192,6 +193,7 @@ def load_app_config(path: Path) -> AppConfig:
         ("gpu", "yue2_bin"),
         ("llm", "polystrata_dir"),
         ("llm", "llama_server_bin"),
+        ("intel", "rustxng_bin"),
     ):
         owner = getattr(config, section)
         selected = getattr(owner, field)

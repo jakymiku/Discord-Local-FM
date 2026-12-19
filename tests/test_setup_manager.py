@@ -181,3 +181,57 @@ async def test_existing_is_preserved(tmp_path):
     assert result.paths["gpu.ffmpeg_bin"] == exe
     assert manager.manifest.components["ffmpeg"].source == "existing"
     assert exe.read_bytes() == b"operator"
+
+
+async def test_optional_rustxng_install_and_checksum(tmp_path):
+    binary = b"rustxng-bin"
+    good_sha = hashlib.sha256(binary).hexdigest()
+    exe_name = "rustxng-v1.0.0-x86_64-pc-windows-msvc.exe"
+    checksum_body = f"{good_sha}  {exe_name}\n"
+
+    def handle(req):
+        if req.url.host == "api.github.com":
+            base = "https://github.com/RustXNG/RustXNG/releases/download/v1.0.0"
+            return httpx.Response(
+                200,
+                json={
+                    "tag_name": "v1.0.0",
+                    "assets": [
+                        {"name": exe_name, "browser_download_url": f"{base}/{exe_name}"},
+                        {
+                            "name": f"{exe_name}.sha256",
+                            "browser_download_url": f"{base}/{exe_name}.sha256",
+                        },
+                        {"name": "LICENSE", "browser_download_url": f"{base}/LICENSE"},
+                        {"name": "NOTICE", "browser_download_url": f"{base}/NOTICE"},
+                    ],
+                },
+            )
+        if req.url.path.endswith(".sha256"):
+            return httpx.Response(200, text=checksum_body)
+        if req.url.path.endswith("LICENSE"):
+            return httpx.Response(200, text="AGPL-3.0")
+        if req.url.path.endswith("NOTICE"):
+            return httpx.Response(200, text="Notice")
+        return httpx.Response(200, content=binary)
+
+    plan = sm.recommend_profile(spec())
+    manager = sm.SetupManager(tmp_path, transport=httpx.MockTransport(handle), plan=plan)
+    assert (await manager.install_or_update("rustxng", choice=plan)).skipped
+
+    plan.install_rustxng = True
+    plan.enable_intel = True
+    checksum_body = f"{'0' * 64}  {exe_name}\n"
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        await manager.install_or_update("rustxng", choice=plan)
+    assert not (tmp_path / "engines/rustxng").exists()
+
+    checksum_body = f"{good_sha}  {exe_name}\n"
+    result = await manager.install_or_update("rustxng", choice=plan)
+    installed = result.paths["intel.rustxng_bin"]
+    assert installed.read_bytes() == binary
+    assert (installed.parent / "LICENSE").read_text() == "AGPL-3.0"
+    assert (installed.parent / "NOTICE").read_text() == "Notice"
+    assert (await manager.check_updates(["rustxng"]))[0].status == "up_to_date"
+    cfg = manager.configure()
+    assert cfg.intel.rustxng_bin == installed and cfg.intel.enabled

@@ -299,10 +299,28 @@ async def test_setup_wizard(controller, tmp_path, monkeypatch):
     path = tmp_path / "config.toml"
     app = setup_ui.SetupWizardApp(controller, path)
     async with app.run_test() as pilot:
-        await pilot.press("down", "enter", "down", "enter", "down", "enter", "enter", "enter")
+        await pilot.press(
+            "down", "enter", "down", "enter", "down", "down", "enter", "enter", "enter"
+        )
     cfg = load_app_config(path)
     assert not cfg.gpu.yue2_enabled and not cfg.intel.enabled
     assert cfg.llm.backend == "llama_server" and "8B" in cfg.llm.model
+
+
+async def test_setup_wizard_rustxng_opt_in(controller, tmp_path, monkeypatch):
+    from discord_local_fm.config import load_app_config
+    from discord_local_fm.tui import setup_ui
+
+    hw = setup_ui.probe_hardware(nvidia_smi_output="RTX,12288", ram_mib=32768)
+    monkeypatch.setattr(setup_ui, "probe_hardware", lambda: hw)
+    path = tmp_path / "config.toml"
+    app = setup_ui.SetupWizardApp(controller, path)
+    async with app.run_test() as pilot:
+        await pilot.press("enter", "enter", "down", "enter", "enter")
+        assert app.screen.plan.install_rustxng and app.screen.plan.enable_intel
+        await pilot.press("enter")
+    cfg = load_app_config(path)
+    assert cfg.intel.enabled
 
 
 async def test_library_picker(controller, tmp_path):

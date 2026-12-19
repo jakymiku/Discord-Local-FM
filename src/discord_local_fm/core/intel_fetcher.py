@@ -23,6 +23,7 @@ from html.parser import HTMLParser
 from itertools import zip_longest
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 import httpx
@@ -134,7 +135,38 @@ _NEWS = {
     ),
 }
 _INTERVAL = {"weather": 1800, "rail": 900, "highway": 900, **dict.fromkeys(_NEWS, 1200)}
+_NON_NEWS_ENGINES = frozenset({
+    "mdn", "wikipedia", "wikipedia any words", "wikipedia entities", "wiktionary",
+    "wikibooks", "wikiquote", "wikisource", "wikispecies", "wikiversity", "wikivoyage",
+    "wikidata", "wikicommons", "crates.io", "npm", "packagist", "repology", "iconify",
+    "openverse", "photon", "openstreetmap", "stack overflow", "github", "dailymotion",
+    "mixcloud", "arxiv", "crossref", "semantic scholar", "europepmc", "artic",
+})
+_NON_NEWS_HOST_SUFFIXES = (
+    "developer.mozilla.org", "wikipedia.org", "wiktionary.org", "wikibooks.org",
+    "wikiquote.org", "wikisource.org", "wikispecies.org", "wikiversity.org",
+    "wikivoyage.org", "wikidata.org",
+)
+_TRAFFIC_BOILERPLATE = re.compile(
+    r"情報(?:を|の)?(?:お知らせ|ご案内)|遅延証明書|"
+    r"^[\s#*・ー\-]*(?:[\w・ー]+)?(?:新幹線|在来線|高速道路)の?(?:運行|運休|遅延|渋滞|交通)情報[。！]?\s*$"
+)
 _Render = Callable[[str], Awaitable[str]]
+
+
+def _is_non_news_result(result: dict) -> bool:
+    engine = str(result.get("engine") or "").strip().lower()
+    if engine in _NON_NEWS_ENGINES:
+        return True
+    raw_url = result.get("url")
+    if isinstance(raw_url, str) and raw_url:
+        try:
+            host = (urlsplit(raw_url).hostname or "").lower()
+        except ValueError:
+            return False
+        if any(host == suffix or host.endswith(f".{suffix}") for suffix in _NON_NEWS_HOST_SUFFIXES):
+            return True
+    return False
 
 
 def local_endpoint(base: str, path: str = "") -> str:
@@ -373,7 +405,9 @@ def _rows(source: _Source, text: str):
             return
         if source.kind == "search":
             for result in data.get("results", [])[:10]:
-                if isinstance(result, dict):
+                if isinstance(result, dict) and not (
+                    source.category in _NEWS and _is_non_news_result(result)
+                ):
                     yield result.get("title"), result.get("content")
             return
         if data.get("url", source.url) != source.url:
@@ -405,7 +439,12 @@ def _parse(source: _Source, text: str) -> list[IntelItem]:
                 if cat == "rail"
                 else (r"(?:高速|道|IC|JCT).*(?:渋滞|通行止)")
             )
-            if not re.search(pattern, line) or re.search("情報はありません|平常運転", line):
+            if (
+                not re.search(pattern, line)
+                or re.search("情報はありません|平常運転", line)
+                or _TRAFFIC_BOILERPLATE.search(label)
+                or _TRAFFIC_BOILERPLATE.search(line)
+            ):
                 continue
         # Duplicate headlines across news feeds count once, even if teasers vary.
         key = label if cat in _NEWS else f"{cat}:{label}:{detail}"

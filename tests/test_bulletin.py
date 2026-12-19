@@ -102,3 +102,14 @@ def test_five_weather_cities():
     cities = ["東京", "大阪", "名古屋", "札幌", "福岡"]
     items = [_item("weather", city, "晴れ。", "https://www.jma.go.jp/forecast") for city in cities]
     assert sorted(i.title for i in select_corner_items(items)) == sorted(cities)
+
+
+def test_rejects_static_rail_boilerplate():
+    from discord_local_fm.core.bulletin import select_corner_items
+
+    url = "https://traininfo.jreast.co.jp/train_info/shinkansen.aspx"
+    heading = _item("rail", "## 新幹線の運休情報", source_url=url)
+    intro = _item("rail", "JR東日本管内の東北新幹線の運休情報をお知らせします。", source_url=url)
+    real = _item("rail", "東北新幹線で運転見合わせ", source_url=url)
+    assert select_corner_items([heading, intro, real]) == (real,)
+    assert [c.item for c in build_bulletin([heading, intro, real], category="rail")] == [real]

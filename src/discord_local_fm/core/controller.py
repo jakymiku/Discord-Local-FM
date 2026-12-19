@@ -229,7 +229,10 @@ class RadioController:
                     if isinstance(exc, ValueError) and str(exc) in {
                         "許可外の配布先",
                         "Windows ZIP unavailable",
+                        "Windows binary unavailable",
                         "missing executable",
+                        "missing checksum",
+                        "SHA-256 mismatch",
                         "Git required for Irodori source",
                         "incomplete download",
                         "unsafe ZIP entry",

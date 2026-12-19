@@ -293,3 +293,52 @@ async def test_weather_area_bypasses_cache(tmp_path):
     assert (await fetcher.fetch_weather_area("横浜")).source_hash == item.source_hash
     assert await fetcher.fetch_weather_area("横浜") is None
     assert calls == ["https://www.jma.go.jp/bosai/forecast/data/overview_forecast/140000.json"] * 3
+
+
+async def test_filters_rustxng_reference_engines_and_rail_boilerplate(tmp_path):
+    def reply(request):
+        url = request.url
+        if url.path == "/search":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "engine": "mdn",
+                            "title": "CSS 生成コンテンツ",
+                            "url": "https://developer.mozilla.org/ja/docs/Web/CSS",
+                        },
+                        {
+                            "engine": "wikipedia",
+                            "title": "ニュース",
+                            "url": "https://ja.wikipedia.org/wiki/ニュース",
+                        },
+                        {
+                            "engine": "wikinews",
+                            "title": "新しい技術発表",
+                            "url": "https://ja.wikinews.org/wiki/example",
+                        },
+                    ]
+                },
+            )
+        if url.path == "/scrape" and "traininfo.jreast" in url.params.get("url", ""):
+            return httpx.Response(
+                200,
+                json={
+                    "markdown": (
+                        "## 新幹線の運休情報\n"
+                        "4時～翌2時の間、東北新幹線の運休情報をお知らせします。\n"
+                        "東北新幹線で運転見合わせ\n"
+                    )
+                },
+            )
+        return httpx.Response(503)
+
+    fetcher = IntelFetcher(
+        IntelConfig(news_categories=["ai"]),
+        cache_dir=tmp_path,
+        transport=httpx.MockTransport(reply),
+    )
+    items = await fetcher.fetch()
+    assert [i.title for i in items if i.category == "ai"] == ["新しい技術発表"]
+    assert [i.title for i in items if i.category == "rail"] == ["東北新幹線で運転見合わせ"]

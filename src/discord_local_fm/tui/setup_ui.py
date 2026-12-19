@@ -84,7 +84,8 @@ class SetupScreen(Screen[bool]):
             (
                 "3/5 ニュース・天気・交通",
                 [
-                    "取得する（主要5都市の天気＋ニュース本文要約・あとからOFF可）",
+                    "取得する（天気・ニュース本文要約・RustXNGなし）",
+                    "取得する＋RustXNGを導入（天気・ニュース＋交通・検索補助 / AGPL-3.0）",
                     "取得しない（音楽と日付・時刻トークのみ・あとからON可）",
                 ],
             ),
@@ -133,7 +134,8 @@ class SetupScreen(Screen[bool]):
         elif self.step == 1:
             self.plan.llm = self.options[i]
         elif self.step == 2:
-            self.plan.enable_intel = i == 0
+            self.plan.enable_intel = i in (0, 1)
+            self.plan.install_rustxng = i == 1
         elif self.step == 3 and i:
             self.token = ""
             self.field = 0
