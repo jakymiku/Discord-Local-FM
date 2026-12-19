@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from discord_local_fm.config import LlmConfig
-from discord_local_fm.core.llm_client import Announcement, LLMClient, _now_context
+from discord_local_fm.core.llm_client import Announcement, LLMClient, _date_context, _now_context
 from discord_local_fm.core.models import BatchSettings, DJPersona, IntelItem, ListenerMail
 
 DJ = DJPersona(
@@ -19,7 +19,13 @@ DJ = DJPersona(
     news_style_caption="明瞭に",
 )
 NOW = datetime(2026, 12, 18, 7, 5)
-CONTEXT = {"date": "2026年12月18日", "weekday": "金曜日", "time": "7時05分", "time_of_day": "朝"}
+CONTEXT = {"date": "2026年12月18日", "weekday": "金曜日", "time_of_day": "朝"}
+NEWS_CONTEXT = {**CONTEXT, "approx_time": "7時台"}
+DATES = {
+    "today": "12月18日（金）",
+    "tomorrow": "12月19日（土）",
+    "day_after_tomorrow": "12月20日（日）",
+}
 TRACK = {"title_ja": "夜空", "music_caption_en": "quiet instrumental waltz"}
 TALK = {"text": "[calm, measured narration]こんばんは。", "style_caption": "穏やかに"}
 
@@ -47,7 +53,10 @@ async def test_batch_in_one_request(n, m):
     body = calls[0]
     system, user = body["messages"]
     assert json.loads(user["content"])["now"] == CONTEXT
-    assert "日付・曜日・時刻" in system["content"] and "挨拶" in system["content"]
+    assert json.loads(user["content"])["dates"] == DATES
+    assert "time" not in json.loads(user["content"])["now"]
+    assert "日付・曜日・時間帯" in system["content"] and "挨拶" in system["content"]
+    assert "具体的な時刻は言わない" in system["content"]
     assert body["model"] == LlmConfig().model
     schema = body["response_format"]["json_schema"]
     assert schema["strict"] and schema["schema"]["additionalProperties"] is False
@@ -165,8 +174,11 @@ async def test_news_corner_schema_and_untrusted_body(bad):
     def reply(request):
         system, user = json.loads(request.content)["messages"]
         prompt = system["content"]
-        assert json.loads(user["content"])["now"] == CONTEXT
-        assert "日付・時刻" in prompt and "『今日』『明日』" in prompt
+        assert json.loads(user["content"])["now"] == NEWS_CONTEXT
+        assert json.loads(user["content"])["dates"] == DATES
+        assert "time" not in json.loads(user["content"])["now"]
+        assert "dates.today" in prompt and "『今日』『明日』" in prompt
+        assert "細かい分単位の現在時刻は絶対に言わない" in prompt
         assert "4パート" in prompt and DJ.news_style_caption in prompt
         assert "英語のASCII文字" not in prompt and "曲名は日本語" not in prompt
         assert "架空の曲名や英語の音楽ジャンル・楽器説明は絶対に書かない" in prompt
@@ -188,3 +200,20 @@ async def test_news_corner_schema_and_untrusted_body(bad):
 )
 def test_time_of_day_boundaries(hour, period):
     assert _now_context(NOW.replace(hour=hour))["time_of_day"] == period
+
+
+@pytest.mark.parametrize(
+    ("minute", "expected"), [(0, None), (4, None), (5, "7時台"), (50, "7時台"), (51, None)]
+)
+def test_approx_time_omitted_near_hour_boundary(minute, expected):
+    ctx = _now_context(NOW.replace(minute=minute), include_hour=True)
+    assert ctx.get("approx_time") == expected
+    assert "time" not in ctx
+
+
+def test_date_context_rolls_over_year_end():
+    assert _date_context(datetime(2026, 12, 31, 23, 50)) == {
+        "today": "12月31日（木）",
+        "tomorrow": "1月1日（金）",
+        "day_after_tomorrow": "1月2日（土）",
+    }

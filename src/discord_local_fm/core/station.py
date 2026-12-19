@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from discord_local_fm.config import AppConfig
@@ -299,9 +299,13 @@ class Station:
         dj, mood = self._dj(), self.controller.state.current_mood
         queue = self.controller.mail_queue
         mails = queue[: settings.announcements_per_batch]
+        remaining = self.scheduler.remaining()
+        air_now = datetime.now().astimezone() + timedelta(
+            seconds=min(max(remaining or 0.0, 0.0), 300.0)
+        )
         plan = await self._session.run(
             lambda client: client.generate_batch(
-                dj, settings, mood, mails=mails, intel=[], now=datetime.now().astimezone()
+                dj, settings, mood, mails=mails, intel=[], now=air_now
             )
         )
         if mood != self.controller.state.current_mood:
@@ -395,7 +399,11 @@ class Station:
                     self._live()
                     planned = await self._session.run(
                         lambda client: client.generate_news_corner(
-                            dj, enriched, target_parts=target_parts
+                            dj,
+                            enriched,
+                            target_parts=target_parts,
+                            now=datetime.now().astimezone()
+                            + timedelta(seconds=min(max(remaining or 0.0, 0.0), 300.0) + 45.0),
                         )
                     )
                 # The wire schema is more permissive than the live clip budget.

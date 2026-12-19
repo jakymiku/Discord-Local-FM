@@ -504,7 +504,7 @@ async def test_live_corner_limits_and_budget(rig, monkeypatch, remaining, cities
     await rig.station._news()
     timeout.assert_any_call(90.0)
     enrich.assert_awaited_once_with(expected)
-    generate.assert_awaited_once_with(DJ, list(expected), target_parts=2)
+    generate.assert_awaited_once_with(DJ, list(expected), target_parts=2, now=ANY)
     assert tuple(job.text for job in rig.speech) == parts
 
 
@@ -538,7 +538,7 @@ async def test_corner_enriches_and_acks_only_after_last_part(rig, monkeypatch, t
     rig.queue.request_news()
     await rig.queue.prefetch()
     intel.fetch_article_bodies.assert_awaited_once_with((item,))
-    generate.assert_awaited_once_with(DJ, [full], target_parts=3)
+    generate.assert_awaited_once_with(DJ, [full], target_parts=3, now=ANY)
     assert rig.events == ["llm", "ref", "tts", "tts", "tts"]
     assert tuple(job.text for job in rig.speech) == parts
     for _ in parts:
@@ -581,7 +581,7 @@ async def test_weather_request(rig, monkeypatch, category):
     intel.fetch_weather_area.assert_awaited_once_with("静岡")
     if category != "tech":
         intel.fetch.assert_not_awaited()
-    generate.assert_awaited_once_with(DJ, expected, target_parts=len(parts))
+    generate.assert_awaited_once_with(DJ, expected, target_parts=len(parts), now=ANY)
     assert tuple(job.text for job in rig.speech) == parts
     assert rig.queue.news_area is rig.queue.news_category is None
 

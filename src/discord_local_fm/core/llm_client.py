@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, TypeVar
 
 import httpx
@@ -148,7 +148,7 @@ _MUSIC_RULES = (
 )
 
 
-def _now_context(now: datetime | None = None) -> dict[str, str]:
+def _now_context(now: datetime | None = None, *, include_hour: bool = False) -> dict[str, str]:
     now = now or datetime.now().astimezone()
     hour = now.hour
     if 4 <= hour <= 6:
@@ -163,11 +163,28 @@ def _now_context(now: datetime | None = None) -> dict[str, str]:
         period = "夜"
     else:
         period = "深夜"
-    return {
+    context = {
         "date": f"{now.year}年{now.month}月{now.day}日",
         "weekday": "月火水木金土日"[now.weekday()] + "曜日",
-        "time": f"{hour}時{now.minute:02d}分",
         "time_of_day": period,
+    }
+    if include_hour and 5 <= now.minute <= 50:
+        # Omit near hour boundaries so playback delay cannot flip the spoken hour.
+        context["approx_time"] = f"{hour}時台"
+    return context
+
+
+def _date_context(now: datetime | None = None) -> dict[str, str]:
+    base = now or datetime.now().astimezone()
+    tomorrow = base + timedelta(days=1)
+    day_after = base + timedelta(days=2)
+    weekdays = "月火水木金土日"
+    return {
+        "today": f"{base.month}月{base.day}日（{weekdays[base.weekday()]}）",
+        "tomorrow": f"{tomorrow.month}月{tomorrow.day}日（{weekdays[tomorrow.weekday()]}）",
+        "day_after_tomorrow": (
+            f"{day_after.month}月{day_after.day}日（{weekdays[day_after.weekday()]}）"
+        ),
     }
 
 
@@ -279,8 +296,14 @@ class LLMClient:
             f" DJ設定: {clean_text(dj.persona_prompt, 800)}。"
             f"報道時の話し方: {clean_text(dj.news_style_caption, 100)}。"
             f"自然なFMラジオのニュース・天気コーナー原稿を{duration}作る。"
-            "現在の日時情報（now）を踏まえ、冒頭や区切りで今の日付・時刻に自然に触れつつ、"
-            "予報の『18日』『19日』なども『今日』『明日』など聞き取りやすく言い換える。"
+            "現在の日時情報（now）と日付早見表（dates）を厳密に照合する。"
+            "生成から放送まで数分ずれる可能性があるため、"
+            "『○時○分』など細かい分単位の現在時刻は絶対に言わない。"
+            "冒頭や区切りでは曜日・時間帯や、now.approx_time がある場合のみその時台に触れる。"
+            "『今日』は dates.today、『明日』は dates.tomorrow、"
+            "『明後日』は dates.day_after_tomorrow と一致する日付のみに使う。"
+            "それ以外の日付（例: 4日後や来週）を絶対に『今日』『明日』『明後日』と言い換えず、"
+            "資料どおりの『○月○日』で読む。迷ったら言い換えず資料の日付表記をそのまま使う。"
             f"締めまで全{target_parts}パート（各100〜260文字、改行なし）に収め、余談のパートは足さない。"
             "各パートの上限を優先し、資料が少なければ短くする。"
             "気象庁の予報本文を地域ごとにわかりやすく要約し、次に交通情報を伝える。"
@@ -299,8 +322,15 @@ class LLMClient:
              "body": clean_text(i.summary, 1200)}
             for i in items
         ]
+        now = now or datetime.now().astimezone()
         parsed = await self._ask(
-            _NewsCorner, prompt, {"now": _now_context(now), "items": references}
+            _NewsCorner,
+            prompt,
+            {
+                "now": _now_context(now, include_hour=True),
+                "dates": _date_context(now),
+                "items": references,
+            },
         )
         if not parsed:
             return None
@@ -327,8 +357,11 @@ class LLMClient:
         n, m = batch.tracks_per_batch, batch.announcements_per_batch
         prompt = (
             f" DJ設定: {clean_text(dj.persona_prompt, 800)}。曲を{n}曲、トークを{m}本作る。"
-            "現在の日時情報（now）を把握し、時間帯に合った自然な挨拶をする。"
-            "毎回ではなく時々、今の日付・曜日・時刻をさりげなく伝える。"
+            "現在の日時情報（now）と日付早見表（dates）を把握し、時間帯に合った自然な挨拶をする。"
+            "生成から放送まで数分〜十数分ずれるため、『○時○分』など具体的な時刻は言わない。"
+            "毎回ではなく時々、今の日付・曜日・時間帯をさりげなく伝える。"
+            "『今日』『明日』『明後日』は dates と一致する日付のみに使い、"
+            "それ以外の日付は言い換えない。"
             "各トークは対応する曲の直前に流れる。曲数とトーク数が同じときは、"
             "1本目で1曲目、2本目で2曲目というように1対1で次の曲を紹介する。"
             "リクエスト順を優先し、該当曲の前にリスナー名とテーマを自然に紹介する。"
@@ -342,8 +375,10 @@ class LLMClient:
             "録音音質や放送エフェクト（ラジオ越し、FM風など）は書かない。"
             f"Irodori-TTS v5 のタグは次から必要なものだけ1本3個まで: {' '.join(TAGS)}。"
         )
+        now = now or datetime.now().astimezone()
         data = {
             "now": _now_context(now),
+            "dates": _date_context(now),
             "mood": clean_text(mood, 400),
             "requests": [
                 {
